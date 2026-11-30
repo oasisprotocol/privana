@@ -100,3 +100,39 @@ jobs:
 
       - name: Test
         run: make test
+
+  healthcheck:
+    name: Healthcheck
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: healthcheck
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.11
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Format check
+        run: uv run ruff format --check .
+        if: always()
+
+      - name: Lint
+        run: uv run ruff check .
+        if: always()
+
+      - name: Typecheck
+        run: uv run mypy
+        if: always()
+
+      - name: Test
+        run: uv run pytest
+        if: always()

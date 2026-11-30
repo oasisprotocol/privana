@@ -17,3 +17,4 @@ test/py/test_accounting_routes.py:generic-api-key:728
 test/py/test_accounting_routes.py:generic-api-key:744
 test/py/test_accounting_routes.py:generic-api-key:745
 test/py/test_accounting_routes.py:generic-api-key:787
+healthcheck/.env.example:generic-api-key:12
