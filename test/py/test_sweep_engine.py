@@ -34,6 +34,7 @@ from src.services.sweep_engine import (
     FINALITY_TIMEOUT_MARGIN,
     BalanceClaimStatus,
     FinalityProgress,
+    GasFunding,
     SweepEngine,
     SweepRecord,
     SweepState,
@@ -836,7 +837,6 @@ def _signed_sweep_record(engine, *, nonce, amount=10**18):
         amount=amount,
         token_id_hex=NATIVE_TOKEN,
         deposit_id_hex="0x" + "33" * 32,
-        gas_funding_tx_hash="0x" + "99" * 32,
         sweep_tx="0x" + raw.hex(),
         sweep_tx_hash="0x" + Web3.keccak(raw).hex(),
         sweep_nonce=nonce,
@@ -1100,13 +1100,30 @@ async def test_assets_claimed_together_sweep_one_after_the_other_and_are_credite
 FUNDING_CAP = GAS_FUNDING_AMOUNT_WEI[84532]
 
 
-def _funded_record(engine, funded: int) -> SweepRecord:
+def _save_funded(engine, chain, deposit_id_hex: str, value: int, nonce: int = 0) -> None:
+    """A mined gas funding of ``value`` wei, as an earlier pass saved it."""
+    chain.tank_blocks[nonce] = START_HEAD
+    engine._save_funding(
+        GasFunding(
+            chain_id=84532,
+            nonce=nonce,
+            recipient=DEPOSIT_ADDRESS,
+            deposit_id_hex=deposit_id_hex,
+            value=value,
+            signed_tx="0x" + f"fund:{nonce}:{value}".encode().hex(),
+            status=1,
+        )
+    )
+
+
+def _funded_record(engine, chain, funded: int) -> SweepRecord:
     """A native deposit funded by an earlier pass, as recovery finds it on disk."""
     _plan(engine)
     record = engine.get_record_by_deposit_id("0x" + "22" * 32)
     record.state = SweepState.GAS_FUNDED if funded else SweepState.SCHEDULED
-    record.gas_funded_sum_wei = funded
     engine._save_record(record)
+    if funded:
+        _save_funded(engine, chain, record.deposit_id_hex, funded)
     return record
 
 
@@ -1119,7 +1136,7 @@ async def test_native_credit_leaves_the_funded_amount_after_the_price_falls(
     engine, mock_accounting, chain
 ):
     funded = 5 * SWEEP_GAS_LIMIT_NATIVE * 10**9  # funded at a far higher price
-    record = _funded_record(engine, funded)
+    record = _funded_record(engine, chain, funded)
 
     await engine._fund_gas_and_sign_sweep(record)
 
@@ -1131,7 +1148,7 @@ async def test_native_credit_leaves_the_funded_amount_after_the_price_falls(
 async def test_further_round_tops_the_funded_amount_up_to_the_cap(engine, mock_accounting, chain):
     price = FUNDING_CAP // SWEEP_GAS_LIMIT_NATIVE  # the fee fits the cap, its budget does not
     funded = SWEEP_GAS_LIMIT_NATIVE * price // 2
-    record = _funded_record(engine, funded)
+    record = _funded_record(engine, chain, funded)
     _set_gas_price(chain, price)
 
     await engine._fund_gas_and_sign_sweep(record)
@@ -1143,7 +1160,7 @@ async def test_further_round_tops_the_funded_amount_up_to_the_cap(engine, mock_a
     )
     saved = engine.get_record_by_deposit_id(record.deposit_id_hex)
     assert saved.state is SweepState.SWEEP_PREPARED
-    assert saved.gas_funded_sum_wei == FUNDING_CAP
+    assert engine._funded_amount(record.deposit_id_hex) == FUNDING_CAP
     assert _signed(mock_accounting, "native")["amount"] == chain.native - FUNDING_CAP
 
 
@@ -1151,17 +1168,17 @@ async def test_further_round_tops_the_funded_amount_up_to_the_cap(engine, mock_a
 async def test_native_sweep_leaves_the_gas_of_a_waiting_token_sweep(engine, mock_accounting, chain):
     """A token sweep that ended its pass after funding still needs that gas."""
     native_funded, token_funded = 10**14, 4 * 10**13  # native covers its fee: no round
-    record = _funded_record(engine, native_funded)
+    record = _funded_record(engine, chain, native_funded)
     token = SweepRecord.from_dict(
         {
             **record.to_dict(),
             "token_id_hex": ERC20_TOKEN,
             "token_address": "0x" + "cc" * 20,
             "deposit_id_hex": "0x" + "44" * 32,
-            "gas_funded_sum_wei": token_funded,
         }
     )
     engine._save_record(token)
+    _save_funded(engine, chain, token.deposit_id_hex, token_funded, nonce=1)
 
     await engine._fund_gas_and_sign_sweep(record)
 
@@ -1174,7 +1191,7 @@ async def test_native_sweep_leaves_the_gas_of_a_waiting_token_sweep(engine, mock
 async def test_fee_above_the_cap_ends_the_pass_without_funding_or_error(
     engine, mock_accounting, chain, caplog, funded
 ):
-    record = _funded_record(engine, funded)
+    record = _funded_record(engine, chain, funded)
     _set_gas_price(chain, FUNDING_CAP // SWEEP_GAS_LIMIT_NATIVE + 1)
 
     await engine.sweep(_id_bytes(record))  # returns: recovery retries it
@@ -1183,7 +1200,8 @@ async def test_fee_above_the_cap_ends_the_pass_without_funding_or_error(
     mock_accounting.generate_sweep_native.assert_not_called()
     mock_accounting.credit_deposit.assert_not_called()
     saved = engine.get_record_by_deposit_id(record.deposit_id_hex)
-    assert (saved.state, saved.gas_funded_sum_wei, saved.error) == (record.state, funded, None)
+    assert (saved.state, saved.error) == (record.state, None)
+    assert engine._funded_amount(record.deposit_id_hex) == funded
     assert "exceeds the funding cap" in caplog.text
 
     _set_gas_price(chain, 10**9)  # the fee drops: the next pass funds and signs
@@ -1195,7 +1213,7 @@ async def test_fee_above_the_cap_ends_the_pass_without_funding_or_error(
 async def test_fee_rising_during_the_round_ends_the_pass_for_the_next_round(
     engine, mock_accounting, chain
 ):
-    record = _funded_record(engine, 0)
+    record = _funded_record(engine, chain, 0)
     fund = mock_accounting.generate_gas_funding_tx.side_effect
 
     async def fund_then_price_triples(**kwargs):
@@ -1211,7 +1229,7 @@ async def test_fee_rising_during_the_round_ends_the_pass_for_the_next_round(
     saved = engine.get_record_by_deposit_id(record.deposit_id_hex)
     assert saved.state is SweepState.GAS_FUNDED
     assert saved.error is None
-    first_round = saved.gas_funded_sum_wei
+    first_round = engine._funded_amount(record.deposit_id_hex)
 
     # The next pass funds the rest of today's budget and signs.
     mock_accounting.generate_gas_funding_tx.side_effect = fund
@@ -1228,10 +1246,301 @@ async def test_fee_rising_during_the_round_ends_the_pass_for_the_next_round(
 @pytest.mark.asyncio
 async def test_l1_fee_rising_during_the_round_ends_the_pass(engine, mock_accounting, chain):
     """The L1 data fee is read again after the round, not reused from before the wait."""
-    record = _funded_record(engine, 0)
+    record = _funded_record(engine, chain, 0)
 
     with patch(L2_FEE_PATCH, new_callable=AsyncMock, side_effect=[0, 10**14]):
         await engine._fund_gas_and_sign_sweep(record)
 
     mock_accounting.generate_sweep_native.assert_not_called()
     assert engine.get_record_by_deposit_id(record.deposit_id_hex).state is SweepState.GAS_FUNDED
+
+
+# A funding is saved before it is broadcast, so a deposit is funded once across passes.
+
+
+def _fundings_sent(mock_accounting) -> list[int]:
+    """The gas tank nonce of each funding signed."""
+    return [
+        call.kwargs["gas_tank_nonce"]
+        for call in mock_accounting.generate_gas_funding_tx.await_args_list
+    ]
+
+
+async def _finish(engine, chain, task):
+    """Mine the sweep the task sent and let it reach the credit."""
+    chain.mine(chain.sweeps[-1], block=chain.head)
+    await chain.advance(chain.head + FINALITY_DEPTH)
+    await task
+
+
+@pytest.mark.asyncio
+async def test_a_funding_without_receipt_is_resent_on_the_next_pass(engine, mock_accounting, chain):
+    """The receipt wait times out (a restart is the same, the record is on disk): the next
+    pass sends the saved tx again instead of a new funding."""
+    chain.fundings_mine = False
+    claim = await _claim(engine, "native")
+    first = asyncio.create_task(engine.resume_incomplete_sweeps())
+    await settle()
+    await chain.advance(now=chain.now + 200)  # past the 120 s receipt wait
+    await first
+    assert engine.get_record_by_deposit_id(claim.record.deposit_id_hex).error is None
+    [raw] = chain.broadcasts
+
+    second = asyncio.create_task(engine.resume_incomplete_sweeps())
+    await settle()
+    assert chain.broadcasts == [raw, raw]
+    chain.mine_funding(raw, block=chain.head)
+    await chain.advance()
+    await _finish(engine, chain, second)
+
+    assert _fundings_sent(mock_accounting) == [0]
+    assert _credits(mock_accounting) == [(_id_bytes(claim.record), 10**18)]
+    assert engine._fundings() == []  # deleted with the sweep record
+
+
+@pytest.mark.asyncio
+async def test_a_failed_pass_after_funding_keeps_the_deposit_id(engine, mock_accounting, chain):
+    sign = mock_accounting.generate_sweep_native.side_effect
+    mock_accounting.generate_sweep_native.side_effect = ConnectionError("signer down")
+    claim = await _claim(engine, "native")
+    await engine.resume_incomplete_sweeps()  # funded, then signing fails
+
+    again = await _claim(engine, "native")
+    assert (again.status, again.record.deposit_id_hex) == (
+        BalanceClaimStatus.IN_FLIGHT,
+        claim.record.deposit_id_hex,
+    )
+
+    mock_accounting.generate_sweep_native.side_effect = sign
+    task = asyncio.create_task(engine.resume_incomplete_sweeps())
+    await settle()
+    await _finish(engine, chain, task)
+    assert _fundings_sent(mock_accounting) == [0]
+    assert _credits(mock_accounting) == [(_id_bytes(claim.record), 10**18)]
+
+
+@pytest.mark.asyncio
+async def test_a_funding_that_hit_a_network_error_keeps_its_nonce(engine, mock_accounting, chain):
+    """The next funding takes the nonce after it and sends the saved one again first, so it
+    is not stuck behind the gap. The failed deposit then finds its funding mined."""
+    chain.funding_send_error = ConnectionError("RPC down")
+    a = (await _claim(engine, "native")).record
+    with pytest.raises(ConnectionError):
+        await engine.sweep(_id_bytes(a))
+
+    b = (await _claim(engine, "erc20")).record
+    task_b = asyncio.create_task(engine.sweep(_id_bytes(b)))
+    await settle()
+    await _finish(engine, chain, task_b)
+
+    task_a = asyncio.create_task(engine.sweep(_id_bytes(a)))
+    await settle()
+    await _finish(engine, chain, task_a)
+
+    assert _fundings_sent(mock_accounting) == [0, 1]
+    fundings = [raw for raw in chain.broadcasts if raw.startswith(b"fund")]
+    assert fundings[1] == fundings[0]  # A's saved tx, sent again before B's
+    assert len(fundings) == 3
+    assert [deposit_id for deposit_id, _ in _credits(mock_accounting)] == [
+        _id_bytes(b),
+        _id_bytes(a),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receipt_shows_up", [True, False], ids=["receipt lags", "no receipt"])
+async def test_a_taken_funding_nonce_without_receipt(
+    engine, mock_accounting, chain, caplog, receipt_shows_up
+):
+    """The funding mined but the receipt node lags: later passes wait for the receipt. Still
+    no receipt once the nonce is final: a warning, and exactly one new funding."""
+    chain.fundings_mine = False
+    claim = await _claim(engine, "native")
+    first = asyncio.create_task(engine.resume_incomplete_sweeps())
+    await settle()
+    await chain.advance(now=chain.now + 200)
+    await first
+    [raw] = chain.broadcasts
+    chain.mine_funding(raw, block=START_HEAD, receipt=False)
+
+    await engine.resume_incomplete_sweeps()  # nonce taken, not final: raises, no new funding
+    assert _fundings_sent(mock_accounting) == [0]
+    assert chain.broadcasts == [raw]
+
+    chain.fundings_mine = True
+    if receipt_shows_up:
+        chain.receipts["0x" + Web3.keccak(raw).hex()] = {"status": 1, "blockNumber": START_HEAD}
+    else:
+        await chain.advance(START_HEAD + FINALITY_DEPTH)
+    task = asyncio.create_task(engine.resume_incomplete_sweeps())
+    await settle()
+    await _finish(engine, chain, task)
+
+    assert _fundings_sent(mock_accounting) == ([0] if receipt_shows_up else [0, 1])
+    assert ("final nonce" in caplog.text) is not receipt_shows_up
+    assert [deposit_id for deposit_id, _ in _credits(mock_accounting)] == [_id_bytes(claim.record)]
+
+
+def test_fundings_without_a_sweep_record_are_deleted_on_load(engine, chain):
+    _save_funded(engine, chain, "0x" + "55" * 32, 10**14)
+    engine.load_incomplete_sweeps()
+    assert engine._fundings() == []
+
+
+def test_persist_error_skips_a_funded_record(engine, chain):
+    """A funded record stays pending for the status endpoint, and a new claim keeps it."""
+    _plan(engine)
+    _save_funded(engine, chain, "0x" + "22" * 32, 10**14)
+    engine.persist_error("0x" + "22" * 32, "receipt polling timed out")
+    assert engine.get_record_by_deposit_id("0x" + "22" * 32).error is None
+
+
+@pytest.mark.asyncio
+async def test_a_sweep_after_a_resent_funding_is_signed_at_the_price_of_then(
+    engine, mock_accounting, chain
+):
+    chain.fundings_mine = False
+    claim = await _claim(engine, "native")
+    first = asyncio.create_task(engine.resume_incomplete_sweeps())
+    await settle()
+    await chain.advance(now=chain.now + 200)
+    await first
+    [raw] = chain.broadcasts
+
+    second = asyncio.create_task(engine.resume_incomplete_sweeps())
+    await settle()  # resent, waiting for its receipt
+    _set_gas_price(chain, 1_500_000_000)  # up from 1.25 gwei, still within the funded amount
+    chain.mine_funding(raw, block=chain.head)
+    await chain.advance()
+    await _finish(engine, chain, second)
+
+    assert _fundings_sent(mock_accounting) == [0]
+    assert _signed(mock_accounting, "native")["gas_price"] == 1_500_000_000
+    assert _credits(mock_accounting) == [(_id_bytes(claim.record), 10**18)]
+
+
+@pytest.mark.asyncio
+async def test_a_native_sweep_waits_while_another_funding_to_its_address_is_unmined(
+    engine, mock_accounting, chain
+):
+    """The token's funding could mine during the native balance read and be swept as deposit."""
+    chain.fundings_mine = False
+    token = (await _claim(engine, "erc20")).record
+    pass_ = asyncio.create_task(engine.sweep(_id_bytes(token)))
+    await settle()
+    await chain.advance(now=chain.now + 200)  # the token's funding receipt wait runs out
+    with pytest.raises(TimeoutError):
+        await pass_
+
+    native = (await _claim(engine, "native")).record
+    await engine.sweep(_id_bytes(native))
+
+    mock_accounting.generate_sweep_native.assert_not_called()
+    assert engine.get_record_by_deposit_id(native.deposit_id_hex).error is None
+
+
+@pytest.mark.asyncio
+async def test_a_lagging_pending_nonce_never_reuses_a_saved_fundings_nonce(
+    engine, mock_accounting, chain
+):
+    """The node's pending count lags behind a mined funding: the next round takes the nonce
+    after it instead of replacing its file."""
+    funded = SWEEP_GAS_LIMIT_NATIVE * 10**9  # below today's fee: one further round
+    record = _funded_record(engine, chain, funded)
+    count = chain.w3.eth.get_transaction_count
+
+    async def lagging_pending(address, block="latest"):
+        return 0 if block == "pending" else await count(address, block)
+
+    chain.w3.eth.get_transaction_count = lagging_pending
+
+    await engine._fund_gas_and_sign_sweep(record)
+
+    assert _fundings_sent(mock_accounting) == [1]
+    assert engine._funded_amount(record.deposit_id_hex) > funded
+
+
+@pytest.mark.asyncio
+async def test_a_funding_whose_receipt_shows_up_by_finality_is_not_funded_again(
+    engine, mock_accounting, chain
+):
+    chain.fundings_mine = False
+    claim = await _claim(engine, "native")
+    first = asyncio.create_task(engine.resume_incomplete_sweeps())
+    await settle()
+    await chain.advance(now=chain.now + 200)
+    await first
+    [raw] = chain.broadcasts
+    chain.mine_funding(raw, block=START_HEAD)
+    await chain.advance(START_HEAD + FINALITY_DEPTH)  # final, and the receipt is there
+
+    task = asyncio.create_task(engine.resume_incomplete_sweeps())
+    await settle()
+    await _finish(engine, chain, task)
+
+    assert _fundings_sent(mock_accounting) == [0]
+    assert _credits(mock_accounting) == [(_id_bytes(claim.record), 10**18)]
+
+
+@pytest.mark.asyncio
+async def test_an_error_from_before_the_first_funding_is_cleared(engine, chain):
+    """The status endpoint must not show a funded deposit that recovery drives as failed."""
+    record = (await _claim(engine, "native")).record
+    engine.persist_error(record.deposit_id_hex, "RPC down")
+    task = asyncio.create_task(engine.sweep(_id_bytes(record)))
+    await settle()  # funded, signed, waiting for the sweep receipt
+    assert engine.get_record_by_deposit_id(record.deposit_id_hex).error is None
+    await _finish(engine, chain, task)
+
+
+@pytest.mark.asyncio
+async def test_settling_a_funding_sends_lower_lost_ones_first(engine, mock_accounting, chain):
+    """B's funding (nonce 1) is driven before A's (nonce 0), and the node lost both: B's pass
+    sends A's first, so B's mines instead of waiting behind the gap."""
+    a = (await _claim(engine, "native")).record
+    b = (await _claim(engine, "erc20")).record
+    for nonce, record in enumerate((a, b)):
+        record.state = SweepState.GAS_FUNDED
+        engine._save_record(record)
+        engine._save_funding(
+            GasFunding(
+                chain_id=84532,
+                nonce=nonce,
+                recipient=DEPOSIT_ADDRESS,
+                deposit_id_hex=record.deposit_id_hex,
+                value=FUNDING_CAP,
+                signed_tx="0x" + f"fund:{nonce}:{FUNDING_CAP}".encode().hex(),
+            )
+        )
+
+    task = asyncio.create_task(engine.sweep(_id_bytes(b)))
+    await settle()
+    await _finish(engine, chain, task)
+
+    mock_accounting.generate_gas_funding_tx.assert_not_called()
+    assert [raw.split(b":")[1] for raw in chain.broadcasts if raw.startswith(b"fund")] == [
+        b"0",
+        b"1",
+    ]
+    assert [deposit_id for deposit_id, _ in _credits(mock_accounting)] == [_id_bytes(b)]
+
+
+@pytest.mark.asyncio
+async def test_a_mined_funding_reorged_out_is_sent_again_before_the_next(
+    engine, mock_accounting, chain
+):
+    """A funding saved as mined is no longer on the chain: the next funding sends it again
+    first instead of waiting behind its nonce."""
+    _funded_record(engine, chain, 10**14)  # saved with status 1 at nonce 0
+    chain.tank_blocks.pop(0)  # reorged out, the node dropped it
+    token = (await _claim(engine, "erc20")).record
+
+    task = asyncio.create_task(engine.sweep(_id_bytes(token)))
+    await settle()
+    await _finish(engine, chain, task)
+
+    assert [raw.split(b":")[1] for raw in chain.broadcasts if raw.startswith(b"fund")] == [
+        b"0",
+        b"1",
+    ]
+    assert _fundings_sent(mock_accounting) == [1]

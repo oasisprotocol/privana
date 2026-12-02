@@ -62,7 +62,6 @@ def test_load_incomplete_sweeps(state_dir):
         amount=10**18,
         token_id_hex="0x" + "11" * 32,
         deposit_id_hex="0x" + "22" * 32,
-        gas_funding_tx_hash="0x" + "ff" * 32,
     )
     _write_record(state_dir, record)
 
@@ -74,7 +73,6 @@ def test_load_incomplete_sweeps(state_dir):
     incomplete = engine.load_incomplete_sweeps()
     assert len(incomplete) == 1
     assert incomplete[0].state == SweepState.GAS_FUNDED
-    assert incomplete[0].gas_funding_tx_hash == "0x" + "ff" * 32
     # Recovery metadata must be populated
     assert incomplete[0].amount == 10**18
     assert incomplete[0].token_id_hex == "0x" + "11" * 32
@@ -229,7 +227,6 @@ async def test_resume_sweep_prepared_with_mined_sweep_tx_is_promoted_and_credite
         sweep_tx_hash="0x" + "dd" * 32,
         sweep_tx="0x010203",
         sweep_nonce=0,
-        gas_funding_tx_hash="0x" + "ff" * 32,
     )
     _write_record(state_dir, record)
 
@@ -590,7 +587,6 @@ async def test_persist_error_does_not_overwrite_a_signed_sweep(state_dir):
         sweep_tx_hash="0x" + "dd" * 32,
         sweep_tx="0x010203",
         sweep_nonce=0,
-        gas_funding_tx_hash="0x" + "ff" * 32,
     )
     _write_record(state_dir, record)
 

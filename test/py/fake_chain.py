@@ -46,7 +46,8 @@ def _key(tx_hash) -> str:
 class FakeChain:
     """Raw txs read ``kind:nonce:amount``, so mining applies their effect.
 
-    Gas funding txs mine when broadcast. A sweep stays pending until the test mines it, or,
+    Gas funding txs mine when broadcast, unless ``fundings_mine`` is off: then they stay
+    pending until ``mine_funding()``. A sweep stays pending until the test mines it, or,
     with ``auto_mine``, mines at the head when broadcast. ``receipts`` is keyed by the
     0x-prefixed tx hash. A sleep parks until ``advance()`` (a mocked sleep would never yield,
     so a poll loop would spin); time.time() reads ``now``.
@@ -61,7 +62,10 @@ class FakeChain:
         self.nonce_blocks = []  # block of each tx the deposit address sent, in nonce order
         self.receipts = {}
         self.broadcasts = []
-        self.tank_nonce = 0
+        self.fundings_mine = True
+        self.funding_send_error = None  # raised by the next funding broadcast
+        self.tank_sent = {}  # gas tank nonce -> funding tx the node accepted
+        self.tank_blocks = {}  # gas tank nonce -> block it was mined in
         self.lag_after_signing = 0  # latest-nonce reads fall behind once a sweep is signed
         self.latest_nonce_lag = 0
         self.on_balance_read = None  # runs once, right after the next balance read
@@ -124,6 +128,14 @@ class FakeChain:
         self.native -= native_out + SWEEP_FEE
         self.nonce_blocks.append(block)
 
+    def mine_funding(self, raw: bytes, *, block: int, receipt: bool = True) -> None:
+        """Mine a gas funding. ``receipt=False`` is a receipt node lagging behind."""
+        _kind, nonce, amount = raw.decode().split(":")
+        self.native += int(amount)
+        self.tank_blocks[int(nonce)] = block
+        if receipt:
+            self.receipts[_key(Web3.keccak(raw))] = {"status": 1, "blockNumber": block}
+
     async def erc20_balance(self, _w3, _token, _holder) -> int:
         return self.token
 
@@ -139,7 +151,13 @@ class FakeChain:
 
     async def _get_transaction_count(self, address, block="latest") -> int:
         if address == GAS_TANK_ADDRESS:
-            return self.tank_nonce
+            if block == "pending":
+                return max(self.tank_sent.keys() | self.tank_blocks.keys(), default=-1) + 1
+            last = self.head if block == "latest" else block
+            count = 0  # a gap stops the count, as on a real chain
+            while self.tank_blocks.get(count, last + 1) <= last:
+                count += 1
+            return count
         if not isinstance(block, int):
             return self.nonce - self.latest_nonce_lag
         return FIRST_NONCE + sum(1 for mined in self.nonce_blocks if mined <= block)
@@ -155,9 +173,17 @@ class FakeChain:
         tx_hash = Web3.keccak(raw)
         kind, _nonce, amount = raw.decode().split(":")
         if kind == "fund":
-            self.native += int(amount)
-            self.tank_nonce += 1
-            self.receipts[_key(tx_hash)] = {"status": 1, "blockNumber": self.head}
+            if self.funding_send_error is not None:
+                error, self.funding_send_error = self.funding_send_error, None
+                raise error
+            self.tank_sent[int(_nonce)] = raw
+            if self.fundings_mine:  # in nonce order: a gap holds back the fundings above it
+                nonce = 0
+                while nonce in self.tank_blocks:
+                    nonce += 1
+                while nonce in self.tank_sent:
+                    self.mine_funding(self.tank_sent[nonce], block=self.head)
+                    nonce += 1
         elif self.auto_mine and _key(tx_hash) not in self.receipts:
             self.mine(raw, block=self.head)
         return tx_hash
