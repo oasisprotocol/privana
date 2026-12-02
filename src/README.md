@@ -59,7 +59,7 @@ src/
 
 Triggered by `POST /deposits/check`. The processor returns within ~2-3 s with the in-flight deposits as a list of pending statuses with their `deposit_id` (empty when there is none); the actual sweep continues in a background task. Clients poll `GET /deposits/status/{deposit_id}`.
 
-Every asset is claimed by balance (the request names a registered `token_id`, which fixes the source chain and the asset; without one every configured token is checked, their balances read in parallel). `claim_balance` reads the current balance and saves a `SCHEDULED` record with a random `deposit_id`. Neither the amount nor the nonce is fixed when the sweep is scheduled: the sweep decides both when it signs, taking the deposit address's current nonce under the address lock, which it holds until its sweep transaction is mined, so sweeps of one address follow each other one mined transaction apart. At most one unfinished sweep per (address, asset) exists, so a repeated claim reports the one in flight (or `busy` while another sweep of the address is being funded, signed or mined). The credit waits until the sweep transaction is `finality_depth` blocks deep, so neither a reorged deposit nor a reorged sweep is ever credited; that wait runs without the address lock, so another asset at the address can be claimed and swept meanwhile. Native sweeps are paid for by the operator: a fresh gas budget is funded per claim, the swept amount leaves that budget behind, and the leftover is credited with the next claim.
+Every asset is claimed by balance (the request names a registered `token_id`, which fixes the source chain and the asset; without one every configured token is checked, their balances read in parallel). `claim_balance` reads the current balance and saves a `SCHEDULED` record with a random `deposit_id`. Neither the amount nor the nonce is fixed when the sweep is scheduled: the sweep decides both when it signs, taking the deposit address's current nonce under the address lock, which it holds until its sweep transaction is mined, so sweeps of one address follow each other one mined transaction apart. At most one unfinished sweep per (address, asset) exists, so a repeated claim reports the one in flight (or `busy` while another sweep of the address is being funded, signed or mined). The credit waits until the sweep transaction is `finality_depth` blocks deep, so neither a reorged deposit nor a reorged sweep is ever credited; that wait runs without the address lock, so another asset at the address can be claimed and swept meanwhile. Native sweeps are paid for by the operator: the record saves the funded amount (the sum of its mined funding rounds, capped per deposit), the swept amount leaves it behind, and the leftover is credited with the next claim.
 
 ```
 Client                       DepositProcessor              SweepEngine                Sapphire
@@ -98,7 +98,7 @@ Key files: `services/onramp_intent.py`, `services/onramp.py`, `services/transak.
  (no record) ──▶ SCHEDULED ──▶ GAS_FUNDED ──▶ SWEEP_PREPARED ──▶ SWEPT ──▶ creditDeposit ──▶ record deleted
                      │              ▲
                      └──────────────┘
-                (gas already on hand: skip funding)
+                (funded amount covers the fee: skip funding)
 ```
 
 Concurrency:
@@ -109,7 +109,7 @@ Concurrency:
 Persistence: one JSON file per active sweep at `/data/sweep-engine/sweep_<deposit_id>.json` (matches `SweepRecord` dataclass; at most one unfinished sweep exists per asset and address, which `claim_balance` finds by scanning the records).
 
 Recovery: the recovery loop (`SWEEP_RECOVERY_INTERVAL = 60s`, first pass at startup) calls `sweep()` for every unfinished record (one another task is already driving returns at once), so recovery follows the state on disk:
-- `SCHEDULED` / `GAS_FUNDED` → fund gas if it was not funded yet, then sign and prepare a fresh sweep.
+- `SCHEDULED` / `GAS_FUNDED` → fund a round if the sweep fee exceeds the funded amount (the sum of the deposit's mined funding rounds, capped per deposit at `GAS_FUNDING_AMOUNT_WEI`), then sign and prepare a fresh sweep. A native sweep leaves the funded amount behind. A fee above the cap, or one that rose above the funded amount during the round, ends the pass without saving an error, and the next pass retries.
 - `SWEEP_PREPARED` → the node knows the sweep tx: wait without the lock until it is `finality_depth` blocks deep. The node does not know it (under the lock): if another tx used its nonce and is final, the tx can never be mined and the record is deleted (the funds stay at the address and the next claim sweeps them); otherwise the recorded signed tx is broadcast again (same hash, amount and nonce; a node that already has it just says so) and mined within 120 s or left for the next pass. If the address nonce is not the tx's own (a gap below it, or the nonce taken but not final yet), the pass ends right after the broadcast instead of holding the lock through that wait. A sweep is never re-signed, so an attempt the node merely lost cannot end up uncredited. A final reverted sweep is logged and its record deleted; the next claim sweeps the balance.
 - `SWEPT` → retry `creditDeposit` (idempotent via `DepositAlreadyProcessed` revert).
 
@@ -204,13 +204,13 @@ ChainConfig(
     chain_id=84532,
     block_time_seconds=0.2,                       # expected time between blocks
     finality_depth=15,                            # block confirmations required
-    gas_funding_amount_wei=200_000_000_000_000,   # cap on per-sweep gas funding
+    gas_funding_amount_wei=200_000_000_000_000,   # cap on a deposit's total gas funding
     min_sweep_gas_price_wei=100_000_000,          # gas-price floor (bad-RPC backstop)
     l2_type=L2Type.OP_STACK,                      # for L1-data-fee estimation
 )
 ```
 
-The amount actually transferred per sweep is derived from the live gas price
+Each funding round tops the deposit's funded amount up to a budget derived from the live gas price
 (sweep gas limit × price × `GAS_FUNDING_HEADROOM` + measured L1 data fee) and
 clamped to `gas_funding_amount_wei`. The sweep gas price itself is
 `max(1.25 × base fee, eth_gasPrice, min_sweep_gas_price_wei)`.

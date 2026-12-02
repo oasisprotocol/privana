@@ -11,7 +11,8 @@ State machine per deposit (one record per token and deposit address, with a rand
 
     SWEPT is only set after the sweep tx is final (receipt status=1, finality_depth deep).
     On ROFL restart / periodic recovery every record is driven again from its saved state:
-      - SCHEDULED / GAS_FUNDED → fund gas if not funded yet, then sign a fresh sweep.
+      - SCHEDULED / GAS_FUNDED → fund a round if the fee exceeds the funded amount, then
+        sign a fresh sweep. A fee above the funding cap ends the pass without an error.
       - SWEEP_PREPARED, mined → wait until final without the lock, then credit.
       - SWEEP_PREPARED the node does not know → under the lock: if another tx used its
         nonce and is final, the record is deleted; otherwise the same signed tx is
@@ -30,7 +31,7 @@ import time
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, NamedTuple, Optional, Protocol, runtime_checkable
+from typing import Any, Dict, Iterator, NamedTuple, Optional, Protocol, runtime_checkable
 
 from web3 import AsyncWeb3, Web3
 from web3.exceptions import TransactionNotFound
@@ -213,7 +214,8 @@ class SweepRecord:
     sweep_tx_hash: Optional[str] = None  # hash of sweep_tx; used for convenience
     sweep_nonce: int = 0  # nonce of sweep_tx; used for convenience
     sweep_block_number: Optional[int] = None
-    gas_funding_tx_hash: Optional[str] = None
+    gas_funding_tx_hash: Optional[str] = None  # latest funding round
+    gas_funded_wei: int = 0  # sum of this deposit's funding rounds mined with status 1
     created_at: float = field(default_factory=time.time)
     retry_count: int = 0
     error: Optional[str] = None
@@ -350,13 +352,17 @@ class SweepEngine:
     def _delete_record(self, deposit_id_hex: str) -> None:
         self._record_path(deposit_id_hex).unlink(missing_ok=True)
 
-    def get_record(self, token_id_hex: str, deposit_address: str) -> Optional[SweepRecord]:
-        """The unfinished sweep of one token at one deposit address, if any."""
+    def _records(self) -> Iterator[SweepRecord]:
+        """Every readable record on disk."""
         for path in self._state_dir.glob("sweep_*.json"):
             try:
-                record = SweepRecord.from_dict(json.loads(path.read_text()))
+                yield SweepRecord.from_dict(json.loads(path.read_text()))
             except Exception:
                 continue  # load_incomplete_sweeps quarantines corrupt files
+
+    def get_record(self, token_id_hex: str, deposit_address: str) -> Optional[SweepRecord]:
+        """The unfinished sweep of one token at one deposit address, if any."""
+        for record in self._records():
             if (
                 record.token_id_hex.lower() == token_id_hex.lower()
                 and record.deposit_address.lower() == deposit_address.lower()
@@ -503,6 +509,8 @@ class SweepEngine:
                         signed_now = record.state in (SweepState.SCHEDULED, SweepState.GAS_FUNDED)
                         if signed_now:
                             await self._fund_gas_and_sign_sweep(record)
+                            if record.state is not SweepState.SWEEP_PREPARED:
+                                return  # waiting for the fee to fit the funded amount
                         if (
                             record.state is SweepState.SWEEP_PREPARED
                             and not await self._broadcast_sweep(record, resend=not signed_now)
@@ -577,26 +585,40 @@ class SweepEngine:
             return None
 
     async def _fund_gas_and_sign_sweep(self, record: SweepRecord) -> None:
-        """Fund the gas budget once per claim, then sign the sweep and save it as SWEEP_PREPARED."""
+        """Fund gas until the funded amount covers the sweep fee, then sign the sweep and
+        save it as SWEEP_PREPARED.
+
+        Returns with the record unsigned, and nothing saved as an error, when the fee is
+        above the funding cap or still above the funded amount after a round: a saved error
+        would let the next claim reset the deposit id and fund again. Recovery retries it.
+        """
         deposit_address = record.deposit_address
         chain_id = record.chain_id
         w3 = self._get_web3(chain_id)
         is_native = record.token_address is None
+        cap = GAS_FUNDING_AMOUNT_WEI[chain_id]
 
-        gas_price = await self._get_safe_gas_price(w3, chain_id)
-
-        # Step 1: Fund the gas budget once per claim; the operator pays the fee.
-        # Over-fund the expected sweep cost: the sweep re-prices after
-        # funding confirms, so exact funding could fall short and cost a
-        # second round; excess is dust. Capped per chain.
         l1_data_fee = await estimate_l1_data_fee(w3, chain_id, is_erc20=not is_native)
         gas_limit = SWEEP_GAS_LIMIT_NATIVE if is_native else SWEEP_GAS_LIMIT_ERC20
-        gas_amount = min(
-            gas_limit * gas_price * GAS_FUNDING_HEADROOM + l1_data_fee,
-            GAS_FUNDING_AMOUNT_WEI[chain_id],
-        )
+        gas_price = await self._get_safe_gas_price(w3, chain_id)
+        sweep_fee = gas_limit * gas_price + l1_data_fee
 
-        if not record.gas_funding_tx_hash:
+        if sweep_fee > record.gas_funded_wei:
+            if sweep_fee > cap:
+                logger.warning(
+                    "Sweep fee %d wei exceeds the funding cap %d wei on chain %d for %s; "
+                    "waiting for the fee to drop",
+                    sweep_fee,
+                    cap,
+                    chain_id,
+                    record.deposit_id_hex,
+                )
+                return
+            # The operator pays the fee. Over-fund the expected cost: the sweep re-prices
+            # after the round is mined, so exact funding could fall short. Headroom ≥ 1
+            # and fee ≤ cap make the round positive, and the total stays within the cap.
+            budget = min(gas_limit * gas_price * GAS_FUNDING_HEADROOM + l1_data_fee, cap)
+            round_wei = budget - record.gas_funded_wei
             # Hold the gas tank lock through receipt confirmation.
             # Releasing after broadcast would let a concurrent sweep read
             # the same nonce before this tx is mined — get_transaction_count
@@ -611,7 +633,7 @@ class SweepEngine:
                 gas_tx = await self._accounting.generate_gas_funding_tx(
                     to_deposit_address=deposit_address,
                     chain_id=chain_id,
-                    gas_amount=gas_amount,
+                    gas_amount=round_wei,
                     gas_tank_nonce=gas_tank_nonce,
                     gas_price=gas_price,
                 )
@@ -625,31 +647,44 @@ class SweepEngine:
                 if gas_receipt["status"] != 1:
                     raise ValueError(f"Gas funding tx reverted: {gas_tx_hash_hex}")
 
+                record.gas_funded_wei += round_wei
                 record.gas_funding_tx_hash = gas_tx_hash_hex
                 record.state = SweepState.GAS_FUNDED
                 self._save_record(record)
 
-        # Step 2: Sweep (re-read gas price — may have changed). The amount is decided
-        # now: the whole balance, native leaving the gas budget behind to pay the fee.
-        # Don't sign a sweep, if current gas price exceeds the gas_amount we paid for.
-        # A later pass signs again at the then-current gas price.
+            # The receipt wait can take minutes: sign at the price of now.
+            gas_price = await self._get_safe_gas_price(w3, chain_id)
+            sweep_fee = gas_limit * gas_price + l1_data_fee
+            if sweep_fee > record.gas_funded_wei:
+                logger.warning(
+                    "Sweep fee %d wei rose above the funded %d wei on chain %d for %s; "
+                    "the next pass funds another round",
+                    sweep_fee,
+                    record.gas_funded_wei,
+                    chain_id,
+                    record.deposit_id_hex,
+                )
+                return
+
+        # The amount is decided now: the whole balance, native leaving behind the funded
+        # amount of this sweep and of the address's other unsigned sweeps on this chain,
+        # which still need their gas. The address lock keeps those records from moving.
         # Nonce before balance: a timed-out sweep mined between the reads leaves this one
         # on a taken nonce (deleted once stale), never on a free nonce with a pre-fee balance.
         nonce = await w3.eth.get_transaction_count(deposit_address)
         amount = await self._get_balance(w3, record.token_address, deposit_address)
         if is_native:
-            amount -= gas_amount
+            amount -= sum(
+                other.gas_funded_wei
+                for other in self._records()
+                if other.chain_id == chain_id
+                and other.deposit_address.lower() == deposit_address.lower()
+                and other.state in (SweepState.SCHEDULED, SweepState.GAS_FUNDED)
+            )
         if amount <= 0:
             self._delete_record(record.deposit_id_hex)
             raise ValueError(
                 f"Nothing to sweep at {deposit_address} on chain {chain_id}; claim again"
-            )
-        gas_price = await self._get_safe_gas_price(w3, chain_id)
-        sweep_fee = gas_limit * gas_price + l1_data_fee
-        if sweep_fee > gas_amount:
-            raise ValueError(
-                f"Sweep fee {sweep_fee} wei at gas price {gas_price} exceeds the gas budget "
-                f"{gas_amount} wei on chain {chain_id}; will retry"
             )
 
         if is_native:
