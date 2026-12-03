@@ -3,8 +3,9 @@
 Called from the /deposits/check API route. Coordinates the sweep engine and the
 accounting contract service.
 
-Every asset is claimed by balance: the whole balance of the asset at the
-deposit address is swept and credited, so no tx hash or amount is needed. Each sweep
+Every asset is claimed by transfer: the final transfers of the asset to the deposit
+address since the last credited sweep are swept and credited, so no tx hash or amount is
+needed from the client. Each sweep
 gets a random deposit_id; at most one unfinished sweep exists per asset and address.
 
 The sweep lifecycle runs in a background task so the API responds within
