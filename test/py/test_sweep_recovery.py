@@ -709,6 +709,7 @@ def _scheduled(deposit_id: bytes) -> SweepRecord:
         beneficiary="0x" + "bb" * 20,
         chain_type="evm",
         version=0,
+        amount=10**18,  # the fake chain's native deposit
         token_id_hex="0x" + "11" * 32,
         deposit_id_hex="0x" + deposit_id.hex(),
     )

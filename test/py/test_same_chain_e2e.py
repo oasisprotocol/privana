@@ -95,8 +95,11 @@ def _single_chain_node(
     transactions: dict | None = None,
     native_balance: int = 0,
     broadcast_hashes: tuple[bytes, ...] = (),
+    deposit: int = 0,
 ) -> AsyncMock:
-    """Mock node answering transaction lookups by hash rather than call order."""
+    """Mock node answering transaction lookups by hash rather than call order.
+
+    It lists one transfer of ``deposit`` to the deposit address at DEPOSIT_BLOCK."""
     receipts = {_hash_key(k): v for k, v in receipts.items()}
     transactions = {_hash_key(k): v for k, v in (transactions or {}).items()}
     for offset, tx_hash in enumerate(broadcast_hashes, start=1):
@@ -117,6 +120,19 @@ def _single_chain_node(
     node.eth.get_balance = AsyncMock(return_value=native_balance)
     node.eth.get_transaction_count = AsyncMock(return_value=0)
     node.eth.send_raw_transaction = AsyncMock(side_effect=list(broadcast_hashes))
+    node.eth.get_block_number = AsyncMock(return_value=LATEST_BLOCK)
+    transfer = {
+        "hash": "0x" + "ab" * 32,
+        "from": BENEFICIARY,
+        "blockNum": hex(DEPOSIT_BLOCK),
+        "rawContract": {"value": hex(deposit)},
+    }
+
+    async def asset_transfers(_method, params):
+        incoming = deposit and "toAddress" in params[0]
+        return {"result": {"transfers": [transfer] if incoming else []}}
+
+    node.provider.make_request = AsyncMock(side_effect=asset_transfers)
     return node
 
 
@@ -232,6 +248,7 @@ async def test_erc20_deposit_on_the_accounting_chain_is_swept_and_credited(
     node = _single_chain_node(
         receipts={},
         broadcast_hashes=(GAS_FUNDING_TX_HASH, SWEEP_TX_HASH),
+        deposit=ONE_HONOR,
     )
     engine_patch = _serve_node(engine, node)
 
@@ -273,6 +290,7 @@ async def test_erc20_sweep_funds_gas_from_the_injected_chain_price(
     node = _single_chain_node(
         receipts={},
         broadcast_hashes=(GAS_FUNDING_TX_HASH, SWEEP_TX_HASH),
+        deposit=ONE_HONOR,
     )
     engine_patch = _serve_node(engine, node)
 
@@ -306,6 +324,7 @@ async def test_native_deposit_on_the_accounting_chain_is_swept_and_credited(
         receipts={},
         native_balance=TWO_ROSE,
         broadcast_hashes=(GAS_FUNDING_TX_HASH, SWEEP_TX_HASH),
+        deposit=TWO_ROSE,
     )
     # The gas funding lands in the balance next to the deposit and is left behind for the fee.
     funded = SWEEP_GAS_LIMIT_NATIVE * SWEEP_GAS_PRICE * GAS_FUNDING_HEADROOM
@@ -340,9 +359,7 @@ async def test_native_deposit_on_the_accounting_chain_is_swept_and_credited(
 @pytest.mark.asyncio
 async def test_deposit_below_the_erc20_minimum_is_not_claimed(processor, engine):
     short = ONE_HONOR - 1
-    node = _single_chain_node(
-        receipts={},
-    )
+    node = _single_chain_node(receipts={}, deposit=short)
     engine_patch = _serve_node(engine, node)
 
     with (
