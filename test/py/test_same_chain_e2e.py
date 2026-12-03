@@ -42,7 +42,8 @@ EVM_SIGNER_ADDRESS = Web3.to_checksum_address("0x" + "f6" * 20)
 
 NATIVE_TOKEN_ID = Web3.keccak(encode(["uint256", "address"], [SAME_CHAIN_ID, "0x" + "00" * 20]))
 ERC20_TOKEN_ID = Web3.keccak(encode(["uint256", "address"], [SAME_CHAIN_ID, TOKEN_ADDRESS]))
-GAS_FUNDING_TX_HASH = b"\xa0" * 32
+GAS_FUNDING_TX = b"\x01gas"
+GAS_FUNDING_TX_HASH = bytes(Web3.keccak(GAS_FUNDING_TX))
 SWEEP_TX = b"\x02sweep"
 SWEEP_TX_HASH = bytes(Web3.keccak(SWEEP_TX))
 WITHDRAWAL_SIGNED_TX = b"\xc0" * 64
@@ -182,7 +183,7 @@ def mock_accounting() -> AsyncMock:
     svc.get_deposit_address = AsyncMock(return_value=DEPOSIT_ADDRESS)
     svc.is_deposit_processed = AsyncMock(return_value=False)
     svc.get_gas_tank_address = AsyncMock(return_value=GAS_TANK_ADDRESS)
-    svc.generate_gas_funding_tx = AsyncMock(return_value=b"\x01gas")
+    svc.generate_gas_funding_tx = AsyncMock(return_value=GAS_FUNDING_TX)
     svc.generate_sweep_native = AsyncMock(return_value=SWEEP_TX)
     svc.generate_sweep_erc20 = AsyncMock(return_value=SWEEP_TX)
     svc.credit_deposit = AsyncMock()
