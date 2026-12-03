@@ -24,6 +24,8 @@ from web3 import Web3
 import src.services.rpc_identity as rpc_identity
 from src.clients.rofl import TransactionRevertedError
 from src.config.chain_config import (
+    GAS_FUNDING_AMOUNT_WEI,
+    GAS_FUNDING_HEADROOM,
     MIN_SWEEP_GAS_PRICE_WEI,
     SWEEP_GAS_LIMIT_NATIVE,
     get_finality_depth,
@@ -321,7 +323,7 @@ async def test_sweep_native_includes_l1_data_fee(engine, mock_accounting):
         _plan(engine)
         await engine.sweep(b"\x22" * 32)
 
-    mock_fee.assert_called_once_with(w3, 84532, is_erc20=False)
+    mock_fee.assert_called_with(w3, 84532, is_erc20=False)
     # gas_price = max(1.25 * 1 gwei base fee, 1 gwei rpc, floor) = 1.25 gwei;
     # gas_amount = native sweep gas * 1.25 gwei * 2 + l1_fee, under the 84532 cap
     call_kwargs = mock_accounting.generate_gas_funding_tx.call_args
@@ -338,7 +340,7 @@ async def test_sweep_erc20_includes_l1_data_fee(engine, mock_accounting, monkeyp
     with patch(L2_FEE_PATCH, new_callable=AsyncMock, return_value=l1_fee) as mock_fee:
         await engine._fund_gas_and_sign_sweep(engine.get_record_by_deposit_id("0x" + "22" * 32))
 
-    mock_fee.assert_called_once_with(chain.w3, 84532, is_erc20=True)
+    mock_fee.assert_called_with(chain.w3, 84532, is_erc20=True)
     # Derived amount (65k gas * 1.25 gwei * 2 + l1_fee = 242.5e12) exceeds the
     # 84532 cap, so funding is clamped to GAS_FUNDING_AMOUNT_WEI.
     call_kwargs = mock_accounting.generate_gas_funding_tx.call_args
@@ -1091,3 +1093,145 @@ async def test_assets_claimed_together_sweep_one_after_the_other_and_are_credite
     ]
     assert engine.get_record_by_deposit_id(a.deposit_id_hex) is None
     assert engine.get_record_by_deposit_id(b.deposit_id_hex) is None
+
+
+# The funded amount, not the current gas price, decides the fee check and the native credit.
+
+FUNDING_CAP = GAS_FUNDING_AMOUNT_WEI[84532]
+
+
+def _funded_record(engine, funded: int) -> SweepRecord:
+    """A native deposit funded by an earlier pass, as recovery finds it on disk."""
+    _plan(engine)
+    record = engine.get_record_by_deposit_id("0x" + "22" * 32)
+    record.state = SweepState.GAS_FUNDED if funded else SweepState.SCHEDULED
+    record.gas_funded_sum_wei = funded
+    engine._save_record(record)
+    return record
+
+
+def _set_gas_price(chain, wei: int) -> None:
+    chain.w3.eth.gas_price = AwaitableValue(wei)
+
+
+@pytest.mark.asyncio
+async def test_native_credit_leaves_the_funded_amount_after_the_price_falls(
+    engine, mock_accounting, chain
+):
+    funded = 5 * SWEEP_GAS_LIMIT_NATIVE * 10**9  # funded at a far higher price
+    record = _funded_record(engine, funded)
+
+    await engine._fund_gas_and_sign_sweep(record)
+
+    mock_accounting.generate_gas_funding_tx.assert_not_called()
+    assert _signed(mock_accounting, "native")["amount"] == chain.native - funded
+
+
+@pytest.mark.asyncio
+async def test_further_round_tops_the_funded_amount_up_to_the_cap(engine, mock_accounting, chain):
+    price = FUNDING_CAP // SWEEP_GAS_LIMIT_NATIVE  # the fee fits the cap, its budget does not
+    funded = SWEEP_GAS_LIMIT_NATIVE * price // 2
+    record = _funded_record(engine, funded)
+    _set_gas_price(chain, price)
+
+    await engine._fund_gas_and_sign_sweep(record)
+
+    mock_accounting.generate_gas_funding_tx.assert_awaited_once()
+    assert (
+        mock_accounting.generate_gas_funding_tx.await_args.kwargs["gas_amount"]
+        == FUNDING_CAP - funded
+    )
+    saved = engine.get_record_by_deposit_id(record.deposit_id_hex)
+    assert saved.state is SweepState.SWEEP_PREPARED
+    assert saved.gas_funded_sum_wei == FUNDING_CAP
+    assert _signed(mock_accounting, "native")["amount"] == chain.native - FUNDING_CAP
+
+
+@pytest.mark.asyncio
+async def test_native_sweep_leaves_the_gas_of_a_waiting_token_sweep(engine, mock_accounting, chain):
+    """A token sweep that ended its pass after funding still needs that gas."""
+    native_funded, token_funded = 10**14, 4 * 10**13  # native covers its fee: no round
+    record = _funded_record(engine, native_funded)
+    token = SweepRecord.from_dict(
+        {
+            **record.to_dict(),
+            "token_id_hex": ERC20_TOKEN,
+            "token_address": "0x" + "cc" * 20,
+            "deposit_id_hex": "0x" + "44" * 32,
+            "gas_funded_sum_wei": token_funded,
+        }
+    )
+    engine._save_record(token)
+
+    await engine._fund_gas_and_sign_sweep(record)
+
+    signed = _signed(mock_accounting, "native")["amount"]
+    assert signed == chain.native - native_funded - token_funded
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("funded", [0, FUNDING_CAP // 2], ids=["new claim", "after a round"])
+async def test_fee_above_the_cap_ends_the_pass_without_funding_or_error(
+    engine, mock_accounting, chain, caplog, funded
+):
+    record = _funded_record(engine, funded)
+    _set_gas_price(chain, FUNDING_CAP // SWEEP_GAS_LIMIT_NATIVE + 1)
+
+    await engine.sweep(_id_bytes(record))  # returns: recovery retries it
+
+    mock_accounting.generate_gas_funding_tx.assert_not_called()
+    mock_accounting.generate_sweep_native.assert_not_called()
+    mock_accounting.credit_deposit.assert_not_called()
+    saved = engine.get_record_by_deposit_id(record.deposit_id_hex)
+    assert (saved.state, saved.gas_funded_sum_wei, saved.error) == (record.state, funded, None)
+    assert "exceeds the funding cap" in caplog.text
+
+    _set_gas_price(chain, 10**9)  # the fee drops: the next pass funds and signs
+    await engine._fund_gas_and_sign_sweep(saved)
+    assert engine.get_record_by_deposit_id(record.deposit_id_hex).state is SweepState.SWEEP_PREPARED
+
+
+@pytest.mark.asyncio
+async def test_fee_rising_during_the_round_ends_the_pass_for_the_next_round(
+    engine, mock_accounting, chain
+):
+    record = _funded_record(engine, 0)
+    fund = mock_accounting.generate_gas_funding_tx.side_effect
+
+    async def fund_then_price_triples(**kwargs):
+        _set_gas_price(chain, 3 * await engine._get_safe_gas_price(chain.w3, 84532))
+        return await fund(**kwargs)
+
+    mock_accounting.generate_gas_funding_tx.side_effect = fund_then_price_triples
+
+    await engine.sweep(_id_bytes(record))
+
+    mock_accounting.generate_sweep_native.assert_not_called()
+    mock_accounting.credit_deposit.assert_not_called()
+    saved = engine.get_record_by_deposit_id(record.deposit_id_hex)
+    assert saved.state is SweepState.GAS_FUNDED
+    assert saved.error is None
+    first_round = saved.gas_funded_sum_wei
+
+    # The next pass funds the rest of today's budget and signs.
+    mock_accounting.generate_gas_funding_tx.side_effect = fund
+    price = await engine._get_safe_gas_price(chain.w3, 84532)
+    budget = SWEEP_GAS_LIMIT_NATIVE * price * GAS_FUNDING_HEADROOM
+    await engine._fund_gas_and_sign_sweep(saved)
+
+    assert mock_accounting.generate_gas_funding_tx.await_args.kwargs["gas_amount"] == (
+        budget - first_round
+    )
+    assert _signed(mock_accounting, "native")["amount"] == chain.native - budget
+
+
+@pytest.mark.asyncio
+async def test_l1_fee_rising_during_the_round_ends_the_pass(engine, mock_accounting, chain):
+    """The L1 data fee is read again after the round, not reused from before the wait."""
+    record = _funded_record(engine, 0)
+
+    with patch(L2_FEE_PATCH, new_callable=AsyncMock, side_effect=[0, 10**14]):
+        await engine._fund_gas_and_sign_sweep(record)
+
+    mock_accounting.generate_sweep_native.assert_not_called()
+    assert engine.get_record_by_deposit_id(record.deposit_id_hex).state is SweepState.GAS_FUNDED
