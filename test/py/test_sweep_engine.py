@@ -1105,7 +1105,7 @@ def _funded_record(engine, funded: int) -> SweepRecord:
     _plan(engine)
     record = engine.get_record_by_deposit_id("0x" + "22" * 32)
     record.state = SweepState.GAS_FUNDED if funded else SweepState.SCHEDULED
-    record.gas_funded_wei = funded
+    record.gas_funded_sum_wei = funded
     engine._save_record(record)
     return record
 
@@ -1143,7 +1143,7 @@ async def test_further_round_tops_the_funded_amount_up_to_the_cap(engine, mock_a
     )
     saved = engine.get_record_by_deposit_id(record.deposit_id_hex)
     assert saved.state is SweepState.SWEEP_PREPARED
-    assert saved.gas_funded_wei == FUNDING_CAP
+    assert saved.gas_funded_sum_wei == FUNDING_CAP
     assert _signed(mock_accounting, "native")["amount"] == chain.native - FUNDING_CAP
 
 
@@ -1158,7 +1158,7 @@ async def test_native_sweep_leaves_the_gas_of_a_waiting_token_sweep(engine, mock
             "token_id_hex": ERC20_TOKEN,
             "token_address": "0x" + "cc" * 20,
             "deposit_id_hex": "0x" + "44" * 32,
-            "gas_funded_wei": token_funded,
+            "gas_funded_sum_wei": token_funded,
         }
     )
     engine._save_record(token)
@@ -1183,7 +1183,7 @@ async def test_fee_above_the_cap_ends_the_pass_without_funding_or_error(
     mock_accounting.generate_sweep_native.assert_not_called()
     mock_accounting.credit_deposit.assert_not_called()
     saved = engine.get_record_by_deposit_id(record.deposit_id_hex)
-    assert (saved.state, saved.gas_funded_wei, saved.error) == (record.state, funded, None)
+    assert (saved.state, saved.gas_funded_sum_wei, saved.error) == (record.state, funded, None)
     assert "exceeds the funding cap" in caplog.text
 
     _set_gas_price(chain, 10**9)  # the fee drops: the next pass funds and signs
@@ -1211,7 +1211,7 @@ async def test_fee_rising_during_the_round_ends_the_pass_for_the_next_round(
     saved = engine.get_record_by_deposit_id(record.deposit_id_hex)
     assert saved.state is SweepState.GAS_FUNDED
     assert saved.error is None
-    first_round = saved.gas_funded_wei
+    first_round = saved.gas_funded_sum_wei
 
     # The next pass funds the rest of today's budget and signs.
     mock_accounting.generate_gas_funding_tx.side_effect = fund

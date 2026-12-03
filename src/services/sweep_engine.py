@@ -215,7 +215,7 @@ class SweepRecord:
     sweep_nonce: int = 0  # nonce of sweep_tx; used for convenience
     sweep_block_number: Optional[int] = None
     gas_funding_tx_hash: Optional[str] = None  # latest funding round
-    gas_funded_wei: int = 0  # sum of this deposit's funding rounds mined with status 1
+    gas_funded_sum_wei: int = 0  # sum of this deposit's funding rounds mined with status 1
     created_at: float = field(default_factory=time.time)
     retry_count: int = 0
     error: Optional[str] = None
@@ -603,7 +603,7 @@ class SweepEngine:
         gas_price = await self._get_safe_gas_price(w3, chain_id)
         sweep_gas_cost = gas_limit * gas_price + l1_data_fee
 
-        if sweep_gas_cost > record.gas_funded_wei:
+        if sweep_gas_cost > record.gas_funded_sum_wei:
             if sweep_gas_cost > gas_cap:
                 logger.warning(
                     "Sweep gas cost %d wei exceeds the funding cap %d wei on chain %d for %s; "
@@ -618,7 +618,7 @@ class SweepEngine:
             # after the round is mined, so exact funding could fall short. Headroom ≥ 1
             # and cost ≤ cap make the round positive, and the total stays within the cap.
             gas_amount = min(gas_limit * gas_price * GAS_FUNDING_HEADROOM + l1_data_fee, gas_cap)
-            gas_amount_fund = gas_amount - record.gas_funded_wei
+            gas_amount_fund = gas_amount - record.gas_funded_sum_wei
             # Hold the gas tank lock through receipt confirmation.
             # Releasing after broadcast would let a concurrent sweep read
             # the same nonce before this tx is mined — get_transaction_count
@@ -647,7 +647,7 @@ class SweepEngine:
                 if gas_receipt["status"] != 1:
                     raise ValueError(f"Gas funding tx reverted: {gas_tx_hash_hex}")
 
-                record.gas_funded_wei += gas_amount_fund
+                record.gas_funded_sum_wei += gas_amount_fund
                 record.gas_funding_tx_hash = gas_tx_hash_hex
                 record.state = SweepState.GAS_FUNDED
                 self._save_record(record)
@@ -656,12 +656,12 @@ class SweepEngine:
             gas_price = await self._get_safe_gas_price(w3, chain_id)
             l1_data_fee = await estimate_l1_data_fee(w3, chain_id, is_erc20=not is_native)
             sweep_gas_cost = gas_limit * gas_price + l1_data_fee
-            if sweep_gas_cost > record.gas_funded_wei:
+            if sweep_gas_cost > record.gas_funded_sum_wei:
                 logger.warning(
                     "Sweep gas cost %d wei rose above the funded %d wei on chain %d for %s; "
                     "the next pass funds another round",
                     sweep_gas_cost,
-                    record.gas_funded_wei,
+                    record.gas_funded_sum_wei,
                     chain_id,
                     record.deposit_id_hex,
                 )
@@ -676,7 +676,7 @@ class SweepEngine:
         amount = await self._get_balance(w3, record.token_address, deposit_address)
         if is_native:
             amount -= sum(
-                other.gas_funded_wei
+                other.gas_funded_sum_wei
                 for other in self._records()
                 if other.chain_id == chain_id
                 and other.deposit_address.lower() == deposit_address.lower()
