@@ -323,7 +323,7 @@ async def test_sweep_native_includes_l1_data_fee(engine, mock_accounting):
         _plan(engine)
         await engine.sweep(b"\x22" * 32)
 
-    mock_fee.assert_called_once_with(w3, 84532, is_erc20=False)
+    mock_fee.assert_called_with(w3, 84532, is_erc20=False)
     # gas_price = max(1.25 * 1 gwei base fee, 1 gwei rpc, floor) = 1.25 gwei;
     # gas_amount = native sweep gas * 1.25 gwei * 2 + l1_fee, under the 84532 cap
     call_kwargs = mock_accounting.generate_gas_funding_tx.call_args
@@ -340,7 +340,7 @@ async def test_sweep_erc20_includes_l1_data_fee(engine, mock_accounting, monkeyp
     with patch(L2_FEE_PATCH, new_callable=AsyncMock, return_value=l1_fee) as mock_fee:
         await engine._fund_gas_and_sign_sweep(engine.get_record_by_deposit_id("0x" + "22" * 32))
 
-    mock_fee.assert_called_once_with(chain.w3, 84532, is_erc20=True)
+    mock_fee.assert_called_with(chain.w3, 84532, is_erc20=True)
     # Derived amount (65k gas * 1.25 gwei * 2 + l1_fee = 242.5e12) exceeds the
     # 84532 cap, so funding is clamped to GAS_FUNDING_AMOUNT_WEI.
     call_kwargs = mock_accounting.generate_gas_funding_tx.call_args
@@ -1223,3 +1223,15 @@ async def test_fee_rising_during_the_round_ends_the_pass_for_the_next_round(
         budget - first_round
     )
     assert _signed(mock_accounting, "native")["amount"] == chain.native - budget
+
+
+@pytest.mark.asyncio
+async def test_l1_fee_rising_during_the_round_ends_the_pass(engine, mock_accounting, chain):
+    """The L1 data fee is read again after the round, not reused from before the wait."""
+    record = _funded_record(engine, 0)
+
+    with patch(L2_FEE_PATCH, new_callable=AsyncMock, side_effect=[0, 10**14]):
+        await engine._fund_gas_and_sign_sweep(record)
+
+    mock_accounting.generate_sweep_native.assert_not_called()
+    assert engine.get_record_by_deposit_id(record.deposit_id_hex).state is SweepState.GAS_FUNDED

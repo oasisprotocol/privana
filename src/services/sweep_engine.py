@@ -11,8 +11,8 @@ State machine per deposit (one record per token and deposit address, with a rand
 
     SWEPT is only set after the sweep tx is final (receipt status=1, finality_depth deep).
     On ROFL restart / periodic recovery every record is driven again from its saved state:
-      - SCHEDULED / GAS_FUNDED → fund a round if the fee exceeds the funded amount, then
-        sign a fresh sweep. A fee above the funding cap ends the pass without an error.
+      - SCHEDULED / GAS_FUNDED → fund a round if the sweep gas cost exceeds the funded amount, then
+        sign a fresh sweep. A cost above the funding cap ends the pass without an error.
       - SWEEP_PREPARED, mined → wait until final without the lock, then credit.
       - SWEEP_PREPARED the node does not know → under the lock: if another tx used its
         nonce and is final, the record is deleted; otherwise the same signed tx is
@@ -510,7 +510,7 @@ class SweepEngine:
                         if signed_now:
                             await self._fund_gas_and_sign_sweep(record)
                             if record.state is not SweepState.SWEEP_PREPARED:
-                                return  # waiting for the fee to fit the funded amount
+                                return  # waiting for the gas cost to fit the funded amount
                         if (
                             record.state is SweepState.SWEEP_PREPARED
                             and not await self._broadcast_sweep(record, resend=not signed_now)
@@ -585,10 +585,10 @@ class SweepEngine:
             return None
 
     async def _fund_gas_and_sign_sweep(self, record: SweepRecord) -> None:
-        """Fund gas until the funded amount covers the sweep fee, then sign the sweep and
+        """Fund gas until the funded amount covers the sweep gas cost, then sign the sweep and
         save it as SWEEP_PREPARED.
 
-        Returns with the record unsigned, and nothing saved as an error, when the fee is
+        Returns with the record unsigned, and nothing saved as an error, when the gas cost is
         above the funding cap or still above the funded amount after a round: a saved error
         would let the next claim reset the deposit id and fund again. Recovery retries it.
         """
@@ -596,29 +596,29 @@ class SweepEngine:
         chain_id = record.chain_id
         w3 = self._get_web3(chain_id)
         is_native = record.token_address is None
-        cap = GAS_FUNDING_AMOUNT_WEI[chain_id]
+        gas_cap = GAS_FUNDING_AMOUNT_WEI[chain_id]
 
         l1_data_fee = await estimate_l1_data_fee(w3, chain_id, is_erc20=not is_native)
         gas_limit = SWEEP_GAS_LIMIT_NATIVE if is_native else SWEEP_GAS_LIMIT_ERC20
         gas_price = await self._get_safe_gas_price(w3, chain_id)
-        sweep_fee = gas_limit * gas_price + l1_data_fee
+        sweep_gas_cost = gas_limit * gas_price + l1_data_fee
 
-        if sweep_fee > record.gas_funded_wei:
-            if sweep_fee > cap:
+        if sweep_gas_cost > record.gas_funded_wei:
+            if sweep_gas_cost > gas_cap:
                 logger.warning(
-                    "Sweep fee %d wei exceeds the funding cap %d wei on chain %d for %s; "
-                    "waiting for the fee to drop",
-                    sweep_fee,
-                    cap,
+                    "Sweep gas cost %d wei exceeds the funding cap %d wei on chain %d for %s; "
+                    "waiting for it to drop",
+                    sweep_gas_cost,
+                    gas_cap,
                     chain_id,
                     record.deposit_id_hex,
                 )
                 return
-            # The operator pays the fee. Over-fund the expected cost: the sweep re-prices
+            # The operator pays the gas. Over-fund the expected cost: the sweep re-prices
             # after the round is mined, so exact funding could fall short. Headroom ≥ 1
-            # and fee ≤ cap make the round positive, and the total stays within the cap.
-            budget = min(gas_limit * gas_price * GAS_FUNDING_HEADROOM + l1_data_fee, cap)
-            round_wei = budget - record.gas_funded_wei
+            # and cost ≤ cap make the round positive, and the total stays within the cap.
+            gas_amount = min(gas_limit * gas_price * GAS_FUNDING_HEADROOM + l1_data_fee, gas_cap)
+            gas_amount_fund = gas_amount - record.gas_funded_wei
             # Hold the gas tank lock through receipt confirmation.
             # Releasing after broadcast would let a concurrent sweep read
             # the same nonce before this tx is mined — get_transaction_count
@@ -633,7 +633,7 @@ class SweepEngine:
                 gas_tx = await self._accounting.generate_gas_funding_tx(
                     to_deposit_address=deposit_address,
                     chain_id=chain_id,
-                    gas_amount=round_wei,
+                    gas_amount=gas_amount_fund,
                     gas_tank_nonce=gas_tank_nonce,
                     gas_price=gas_price,
                 )
@@ -647,19 +647,20 @@ class SweepEngine:
                 if gas_receipt["status"] != 1:
                     raise ValueError(f"Gas funding tx reverted: {gas_tx_hash_hex}")
 
-                record.gas_funded_wei += round_wei
+                record.gas_funded_wei += gas_amount_fund
                 record.gas_funding_tx_hash = gas_tx_hash_hex
                 record.state = SweepState.GAS_FUNDED
                 self._save_record(record)
 
-            # The receipt wait can take minutes: sign at the price of now.
+            # The receipt wait can take minutes: sign at the gas price and L1 fee of now.
             gas_price = await self._get_safe_gas_price(w3, chain_id)
-            sweep_fee = gas_limit * gas_price + l1_data_fee
-            if sweep_fee > record.gas_funded_wei:
+            l1_data_fee = await estimate_l1_data_fee(w3, chain_id, is_erc20=not is_native)
+            sweep_gas_cost = gas_limit * gas_price + l1_data_fee
+            if sweep_gas_cost > record.gas_funded_wei:
                 logger.warning(
-                    "Sweep fee %d wei rose above the funded %d wei on chain %d for %s; "
+                    "Sweep gas cost %d wei rose above the funded %d wei on chain %d for %s; "
                     "the next pass funds another round",
-                    sweep_fee,
+                    sweep_gas_cost,
                     record.gas_funded_wei,
                     chain_id,
                     record.deposit_id_hex,
