@@ -6,6 +6,7 @@ without hitting real chains.
 
 import asyncio
 import itertools
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -1137,6 +1138,20 @@ async def test_native_credit_leaves_the_funded_amount_after_the_price_falls(
 ):
     funded = 5 * SWEEP_GAS_LIMIT_NATIVE * 10**9  # funded at a far higher price
     record = _funded_record(engine, chain, funded)
+
+    await engine._fund_gas_and_sign_sweep(record)
+
+    mock_accounting.generate_gas_funding_tx.assert_not_called()
+    assert _signed(mock_accounting, "native")["amount"] == chain.native - funded
+
+
+@pytest.mark.asyncio
+async def test_a_funding_saved_by_newer_code_still_counts(engine, mock_accounting, chain):
+    """After a rollback, a funding file with fields this version doesn't know is still read."""
+    funded = 5 * SWEEP_GAS_LIMIT_NATIVE * 10**9
+    record = _funded_record(engine, chain, funded)
+    [path] = engine._state_dir.glob("funding_*.json")
+    path.write_text(json.dumps(json.loads(path.read_text()) | {"gas_price": 10**9}))
 
     await engine._fund_gas_and_sign_sweep(record)
 

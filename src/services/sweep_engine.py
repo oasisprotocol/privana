@@ -263,6 +263,11 @@ class GasFunding:
     def tx_hash(self) -> str:
         return _to_hex(Web3.keccak(hexstr=self.signed_tx))
 
+    @classmethod
+    def from_dict(cls, data: dict) -> "GasFunding":
+        known = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in data.items() if k in known})
+
 
 class SweepEngine:
     """Manages sweep lifecycle: fund gas, sign, send, wait until final, credit.
@@ -397,7 +402,7 @@ class SweepEngine:
         found = []
         for path in self._state_dir.glob("funding_*.json"):
             try:
-                funding = GasFunding(**json.loads(path.read_text()))
+                funding = GasFunding.from_dict(json.loads(path.read_text()))
             except Exception:
                 logger.critical("Unreadable gas funding %s", path)
                 continue
