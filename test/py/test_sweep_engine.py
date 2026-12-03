@@ -34,10 +34,14 @@ from src.services.sweep_engine import (
     FINALITY_TIMEOUT_MARGIN,
     BalanceClaimStatus,
     FinalityProgress,
+    FundingAction,
+    FundingTx,
     GasFunding,
     SweepEngine,
     SweepRecord,
     SweepState,
+    _bumped,
+    _funding_action,
 )
 
 L2_FEE_PATCH = "src.services.sweep_engine.estimate_l1_data_fee"
@@ -1510,6 +1514,7 @@ async def test_settling_a_funding_sends_lower_lost_ones_first(engine, mock_accou
                 deposit_id_hex=record.deposit_id_hex,
                 value=FUNDING_CAP,
                 signed_tx="0x" + f"fund:{nonce}:{FUNDING_CAP}".encode().hex(),
+                gas_price=1_250_000_000,  # the safe gas price: resent, not replaced
             )
         )
 
@@ -1544,3 +1549,259 @@ async def test_a_mined_funding_reorged_out_is_sent_again_before_the_next(
         b"1",
     ]
     assert _fundings_sent(mock_accounting) == [1]
+
+
+# A funding priced below the safe gas price is replaced at its nonce (#381).
+
+SAFE, CEILING = 100, 1000
+
+
+@pytest.mark.parametrize(
+    ("gas_price", "state", "action"),
+    [
+        (50, {"mined": True, "nonce_used": True, "nonce_final": True}, FundingAction.FUNDED),
+        (50, {"nonce_used": True, "nonce_final": True}, FundingAction.VOID),
+        (50, {"nonce_used": True}, FundingAction.WAIT),
+        (50, {}, FundingAction.REPLACE),
+        (SAFE, {}, FundingAction.RESEND),
+        (SAFE, {"underpriced": True}, FundingAction.REPLACE),
+        (950, {"safe_gas_price": 2000}, FundingAction.RESEND_AT_CEILING),
+        (950, {"underpriced": True}, FundingAction.RESEND_AT_CEILING),
+    ],
+    ids=[
+        "receipt",
+        "final nonce",
+        "used nonce",
+        "below safe",
+        "at safe",
+        "underpriced",
+        "bump above ceiling",
+        "underpriced at ceiling",
+    ],
+)
+def test_funding_action(gas_price, state, action):
+    state = {
+        "mined": False,
+        "nonce_used": False,
+        "nonce_final": False,
+        "safe_gas_price": SAFE,
+        **state,
+    }
+    assert _funding_action(gas_price, ceiling=CEILING, **state) is action
+
+
+def _funding_raw(nonce: int, value: int, gas_price: int) -> bytes:
+    return f"fund:{nonce}:{value}:{gas_price}".encode()
+
+
+def _to_signed(raw: bytes) -> str:
+    return "0x" + raw.hex()
+
+
+def _save_unmined(engine, record, value: int, gas_price: int, *replacements) -> GasFunding:
+    """A funding at gas tank nonce 0 an earlier pass broadcast, no receipt seen yet."""
+    funding = GasFunding(
+        chain_id=84532,
+        nonce=0,
+        recipient=DEPOSIT_ADDRESS,
+        deposit_id_hex=record.deposit_id_hex,
+        value=value,
+        signed_tx=_to_signed(_funding_raw(0, value, gas_price)),
+        gas_price=gas_price,
+        replacements=[FundingTx(v, p, _to_signed(_funding_raw(0, v, p))) for v, p in replacements],
+    )
+    engine._save_funding(funding)
+    return funding
+
+
+SAFE_GWEI = 1_250_000_000  # the fake chain's safe gas price: 1.25 × its 1 gwei base fee
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mines", ["replacement", "original"])
+async def test_a_funding_below_the_safe_gas_price_is_replaced(
+    engine, mock_accounting, chain, mines
+):
+    """A base-fee spike leaves the funding unmined: the next pass replaces it at the same
+    nonce, saved before broadcast. The deposit is funded at the value of whichever mines."""
+    chain.fundings_mine = False
+    claim = await _claim(engine, "native")
+    first = asyncio.create_task(engine.resume_incomplete_sweeps())
+    await settle()
+    await chain.advance(now=chain.now + 200)  # past the 120 s receipt wait
+    await first
+
+    send = chain.w3.eth.send_raw_transaction
+    saved_at_send = []
+
+    async def note_saved_txs(raw):
+        saved_at_send.append([tx.signed_tx for f in engine._fundings() for tx in f.txs])
+        return await send(raw)
+
+    chain.w3.eth.send_raw_transaction = note_saved_txs
+    _set_gas_price(chain, 2 * 10**9)
+    second = asyncio.create_task(engine.resume_incomplete_sweeps())
+    await settle()
+    [funding] = engine._fundings()
+    original, replacement = funding.txs
+    assert (original.gas_price, replacement.gas_price) == (SAFE_GWEI, 2 * 10**9)
+    assert replacement.value == SWEEP_GAS_LIMIT_NATIVE * 2 * 10**9 * GAS_FUNDING_HEADROOM
+    assert chain.broadcasts[-1] == bytes.fromhex(replacement.signed_tx[2:])
+    assert replacement.signed_tx in saved_at_send[-1]
+
+    mined = replacement if mines == "replacement" else original
+    chain.mine_funding(bytes.fromhex(mined.signed_tx[2:]), block=chain.head)
+    await chain.advance()
+    await _finish(engine, chain, second)
+
+    assert _fundings_sent(mock_accounting) == [0, 0]
+    # The sweep leaves exactly the mined value behind, so the deposit is credited whole.
+    assert _credits(mock_accounting) == [(_id_bytes(claim.record), 10**18)]
+
+
+@pytest.mark.asyncio
+async def test_a_replacement_tops_up_to_the_gas_amount_at_a_price_within_the_ceiling(
+    engine, mock_accounting, chain
+):
+    """The deposit has a mined round already: the replacement sends the rest of the gas
+    amount, and the safe gas price above the ceiling is clamped to the ceiling."""
+    ceiling = GAS_FUNDING_AMOUNT_WEI[84532] // SWEEP_GAS_LIMIT_NATIVE
+    record = _funded_record(engine, chain, 10**13)  # mined at nonce 0
+    stuck = ceiling * 9 // 10 - 1  # its 10% bump stays within the ceiling
+    engine._save_funding(
+        GasFunding(
+            chain_id=84532,
+            nonce=1,
+            recipient=DEPOSIT_ADDRESS,
+            deposit_id_hex=record.deposit_id_hex,
+            value=10**13,
+            signed_tx=_to_signed(_funding_raw(1, 10**13, stuck)),
+            gas_price=stuck,
+        )
+    )
+    _set_gas_price(chain, ceiling + 1)
+
+    await engine._fund_gas_and_sign_sweep(
+        record
+    )  # replaced and mined, then the fee is above the cap
+
+    sent = mock_accounting.generate_gas_funding_tx.await_args.kwargs
+    assert (sent["gas_tank_nonce"], sent["gas_price"]) == (1, ceiling)
+    assert sent["gas_amount"] == FUNDING_CAP - 10**13
+
+
+@pytest.mark.asyncio
+async def test_a_funding_replaced_twice_is_funded_at_the_tx_that_mined(
+    engine, mock_accounting, chain
+):
+    """A, then B, then C: B mines, so the native sweep leaves B's value behind, not C's."""
+    record = _funded_record(engine, chain, 0)
+    a, b, c = (10**14, 10**9), (2 * 10**14, 2 * 10**9), (3 * 10**14, 3 * 10**9)
+    _save_unmined(engine, record, *a, b, c)
+    chain.mine_funding(_funding_raw(0, *b), block=chain.head)
+
+    await engine._fund_gas_and_sign_sweep(record)
+
+    [funding] = engine._fundings()
+    assert (funding.funded, len(funding.txs)) == (b[0], 2)
+    assert _signed(mock_accounting, "native")["amount"] == chain.native - b[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("safe_above_ceiling", "error"),
+    [(True, "already known"), (False, "transaction underpriced")],
+    ids=["below the safe gas price", "underpriced"],
+)
+async def test_a_funding_at_the_ceiling_is_resent_unchanged(
+    engine, mock_accounting, chain, caplog, safe_above_ceiling, error
+):
+    """A replacement would be priced above the ceiling: resent once as is and the pass ends,
+    critical logged once, then a warning on each pass."""
+    ceiling = GAS_FUNDING_AMOUNT_WEI[84532] // SWEEP_GAS_LIMIT_NATIVE
+    record = _funded_record(engine, chain, 0)
+    funding = _save_unmined(engine, record, 10**14, ceiling - 1)
+    if safe_above_ceiling:
+        _set_gas_price(chain, ceiling + 1)
+
+    async def reject(raw):
+        chain.broadcasts.append(bytes(raw))
+        raise ValueError(error)
+
+    chain.w3.eth.send_raw_transaction = reject
+
+    for _ in range(2):
+        with pytest.raises(ValueError, match="will retry"):
+            await engine._fund_gas_and_sign_sweep(record)
+
+    mock_accounting.generate_gas_funding_tx.assert_not_called()
+    assert chain.broadcasts == [bytes.fromhex(funding.signed_tx[2:])] * 2
+    assert engine._fundings()[0].replacements == []
+    ceiling_logs = [r.levelname for r in caplog.records if "ceiling" in r.getMessage()]
+    assert ceiling_logs == ["CRITICAL", "WARNING"]
+
+
+@pytest.mark.asyncio
+async def test_a_resend_the_node_rejects_as_underpriced_is_replaced(engine, mock_accounting, chain):
+    record = _funded_record(engine, chain, 0)
+    _save_unmined(engine, record, 10**14, SAFE_GWEI)  # at the safe gas price: a plain resend
+    chain.funding_send_error = ValueError("replacement transaction underpriced")
+
+    await engine._fund_gas_and_sign_sweep(record)
+
+    [funding] = engine._fundings()
+    assert funding.latest.gas_price == _bumped(SAFE_GWEI)
+    assert funding.funded == funding.latest.value
+    assert _signed(mock_accounting, "native")["amount"] == chain.native - funding.latest.value
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_resend_reads_a_taken_nonce_whatever_the_wording(
+    engine, mock_accounting, chain
+):
+    """Sapphire says "invalid nonce", geth "nonce too low": another tx took the nonce. No
+    receipt and not final: wait. Final with still no receipt: fund again."""
+    record = _funded_record(engine, chain, 0)
+    _save_unmined(engine, record, 10**14, SAFE_GWEI)
+    send = chain.w3.eth.send_raw_transaction
+
+    async def taken_by_another_tx(raw):
+        chain.tank_blocks[0] = chain.head
+        chain.w3.eth.send_raw_transaction = send
+        raise ValueError("invalid nonce")
+
+    chain.w3.eth.send_raw_transaction = taken_by_another_tx
+
+    with pytest.raises(ValueError, match="will retry"):
+        await engine._fund_gas_and_sign_sweep(record)
+    mock_accounting.generate_gas_funding_tx.assert_not_called()
+
+    await chain.advance(chain.head + FINALITY_DEPTH)
+    await engine._fund_gas_and_sign_sweep(record)
+    assert _fundings_sent(mock_accounting) == [1]
+
+
+@pytest.mark.asyncio
+async def test_a_receipt_showing_up_after_the_nonce_reads_is_funded_not_voided(
+    engine, mock_accounting, chain
+):
+    """The receipt node catches up between the final-nonce read and the receipt read:
+    receipts are read last, so the funding counts and is not funded again."""
+    record = _funded_record(engine, chain, 0)
+    _save_unmined(engine, record, 10**14, SAFE_GWEI)
+    raw = _funding_raw(0, 10**14, SAFE_GWEI)
+    chain.mine_funding(raw, block=START_HEAD, receipt=False)
+    await chain.advance(START_HEAD + FINALITY_DEPTH)
+    count = chain.w3.eth.get_transaction_count
+
+    async def receipt_catches_up(address, block="latest"):
+        result = await count(address, block)
+        chain.receipts["0x" + Web3.keccak(raw).hex()] = {"status": 1, "blockNumber": START_HEAD}
+        return result
+
+    chain.w3.eth.get_transaction_count = receipt_catches_up
+
+    await engine._fund_gas_and_sign_sweep(record)
+
+    mock_accounting.generate_gas_funding_tx.assert_not_called()
+    assert engine._funded_amount(record.deposit_id_hex) == 10**14

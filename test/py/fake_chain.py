@@ -44,7 +44,8 @@ def _key(tx_hash) -> str:
 
 
 class FakeChain:
-    """Raw txs read ``kind:nonce:amount``, so mining applies their effect.
+    """Raw txs read ``kind:nonce:amount``, fundings ``fund:nonce:amount:gas_price``, so mining
+    applies their effect.
 
     Gas funding txs mine when broadcast, unless ``fundings_mine`` is off: then they stay
     pending until ``mine_funding()``. A sweep stays pending until the test mines it, or,
@@ -130,7 +131,7 @@ class FakeChain:
 
     def mine_funding(self, raw: bytes, *, block: int, receipt: bool = True) -> None:
         """Mine a gas funding. ``receipt=False`` is a receipt node lagging behind."""
-        _kind, nonce, amount = raw.decode().split(":")
+        _kind, nonce, amount, *_gas_price = raw.decode().split(":")
         self.native += int(amount)
         self.tank_blocks[int(nonce)] = block
         if receipt:
@@ -171,7 +172,7 @@ class FakeChain:
         raw = bytes(raw)
         self.broadcasts.append(raw)
         tx_hash = Web3.keccak(raw)
-        kind, _nonce, amount = raw.decode().split(":")
+        kind, _nonce, amount, *_gas_price = raw.decode().split(":")
         if kind == "fund":
             if self.funding_send_error is not None:
                 error, self.funding_send_error = self.funding_send_error, None
@@ -201,8 +202,8 @@ def attach_chain(engine, accounting, monkeypatch, *, auto_mine: bool = False) ->
         chain.latest_nonce_lag = chain.lag_after_signing
         return f"erc20:{nonce}:{amount}".encode()
 
-    async def fund_gas(*, gas_amount, gas_tank_nonce, **_):
-        return f"fund:{gas_tank_nonce}:{gas_amount}".encode()
+    async def fund_gas(*, gas_amount, gas_tank_nonce, gas_price, **_):
+        return f"fund:{gas_tank_nonce}:{gas_amount}:{gas_price}".encode()
 
     accounting.generate_sweep_native.side_effect = sign_native
     accounting.generate_sweep_erc20.side_effect = sign_erc20
