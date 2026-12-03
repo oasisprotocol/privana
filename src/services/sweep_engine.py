@@ -11,7 +11,8 @@ State machine per deposit (one record per token and deposit address, with a rand
 
     SWEPT is only set after the sweep tx is final (receipt status=1, finality_depth deep).
     On ROFL restart / periodic recovery every record is driven again from its saved state:
-      - SCHEDULED / GAS_FUNDED → settle a saved funding without a receipt (resend it), fund
+      - SCHEDULED / GAS_FUNDED → settle a saved funding without a receipt (resend it, or
+        replace it at a higher price when it is priced below the safe gas price), fund
         a round if the sweep gas cost exceeds the funded amount, then sign a fresh sweep.
         A cost above the funding cap ends the pass without an error.
       - SWEEP_PREPARED, mined → wait until final without the lock, then credit.
@@ -242,6 +243,19 @@ class SweepRecord:
 
 
 @dataclass
+class FundingTx:
+    """One signed tx of a gas funding: the first one or a replacement at its nonce."""
+
+    value: int
+    gas_price: int
+    signed_tx: str
+
+    @property
+    def tx_hash(self) -> str:
+        return _to_hex(Web3.keccak(hexstr=self.signed_tx))
+
+
+@dataclass
 class GasFunding:
     """A gas tank tx funding a deposit address, saved before it is broadcast.
 
@@ -257,11 +271,88 @@ class GasFunding:
     deposit_id_hex: str
     value: int
     signed_tx: str
-    status: Optional[int] = None  # receipt status, None until mined
+    status: Optional[int] = None  # receipt status of the mined tx, None until mined
+    gas_price: int = 0
+    # Same nonce, a higher price, oldest first. Once one tx mines, the later ones are dropped.
+    replacements: list[FundingTx] = field(default_factory=list)
+
+    def __post_init__(self):
+        self.replacements = [
+            r if isinstance(r, FundingTx) else FundingTx(**r) for r in self.replacements
+        ]
+
+    @property
+    def txs(self) -> list[FundingTx]:
+        return [FundingTx(self.value, self.gas_price, self.signed_tx), *self.replacements]
+
+    @property
+    def latest(self) -> FundingTx:
+        return self.txs[-1]
 
     @property
     def tx_hash(self) -> str:
-        return _to_hex(Web3.keccak(hexstr=self.signed_tx))
+        return self.latest.tx_hash
+
+    @property
+    def funded(self) -> int:
+        """What it sent to the address: the value of the tx that mined, the latest one."""
+        return self.latest.value if self.status == 1 else 0
+
+
+class FundingAction(str, Enum):
+    FUNDED = "funded"  # a receipt for one of its txs
+    VOID = "void"  # nonce final, no receipt: fund again
+    WAIT = "wait"  # nonce used, no receipt yet
+    REPLACE = "replace"
+    RESEND = "resend"
+    RESEND_AT_CEILING = "resend_at_ceiling"  # a replacement would be priced above the ceiling
+
+
+def _bumped(gas_price: int) -> int:
+    """The lowest price a node accepts to replace a tx at ``gas_price``: 10% more."""
+    return gas_price * 11 // 10 + 1
+
+
+def _gas_price_ceiling(chain_id: int) -> int:
+    """The highest gas price at which the funding cap still pays a native sweep."""
+    return GAS_FUNDING_AMOUNT_WEI[chain_id] // SWEEP_GAS_LIMIT_NATIVE
+
+
+def _gas_amount(chain_id: int, gas_limit: int, gas_price: int, l1_data_fee: int) -> int:
+    """The gas budget funded to a deposit address, within the funding cap."""
+    return min(
+        gas_limit * gas_price * GAS_FUNDING_HEADROOM + l1_data_fee, GAS_FUNDING_AMOUNT_WEI[chain_id]
+    )
+
+
+def _funding_action(
+    gas_price: int,
+    *,
+    mined: bool,
+    nonce_used: bool,
+    nonce_final: bool,
+    safe_gas_price: int,
+    ceiling: int,
+    underpriced: bool = False,
+) -> FundingAction:
+    """What to do with a funding no receipt was saved for, first match wins.
+
+    ``gas_price`` is its latest tx's, ``mined`` whether any of its txs has a receipt,
+    ``nonce_used`` and ``nonce_final`` whether the gas tank's nonce count is past it at the
+    latest block and ``finality_depth`` blocks back, ``underpriced`` whether the node just
+    rejected it as underpriced.
+    """
+    if mined:
+        return FundingAction.FUNDED
+    if nonce_final:
+        return FundingAction.VOID
+    if nonce_used:
+        return FundingAction.WAIT
+    if gas_price < safe_gas_price or underpriced:
+        if _bumped(gas_price) <= ceiling:
+            return FundingAction.REPLACE
+        return FundingAction.RESEND_AT_CEILING
+    return FundingAction.RESEND
 
     @classmethod
     def from_dict(cls, data: dict) -> "GasFunding":
@@ -302,6 +393,8 @@ class SweepEngine:
         # Recovery loop state
         self._recovery_running = False
         self._recovery_task: Optional[asyncio.Task] = None
+        # (chain id, nonce) of the fundings stuck at the gas price ceiling, logged critical once
+        self._at_ceiling: set[tuple[int, int]] = set()
 
     def _get_address_lock(self, deposit_address: str, chain_id: int) -> asyncio.Lock:
         """Get or create the per-address lock for concurrent sweep protection."""
@@ -412,7 +505,7 @@ class SweepEngine:
 
     def _funded_amount(self, deposit_id_hex: str) -> int:
         """What the deposit's mined fundings sent to its address."""
-        return sum(f.value for f in self._fundings(deposit_id_hex) if f.status == 1)
+        return sum(f.funded for f in self._fundings(deposit_id_hex))
 
     def _resumable(self, record: SweepRecord) -> bool:
         """Whether the record keeps its deposit id.
@@ -654,68 +747,183 @@ class SweepEngine:
         except TransactionNotFound:
             return None
 
-    async def _settle_funding(self, w3: AsyncWeb3, funding: GasFunding) -> None:
+    async def _settle_funding(
+        self, w3: AsyncWeb3, funding: GasFunding, gas_limit: int, is_native: bool
+    ) -> None:
         """Resolve a saved funding no receipt was seen for, under the gas tank lock.
 
-        Its nonce free: the saved tx is sent again and its receipt awaited. Its nonce taken
-        but not final: raises, the receipt node may lag, so a later pass checks again. Its
-        nonce final with still no receipt: the funding is dropped with a warning, and the
-        caller funds again.
+        Acts on `_funding_action`: saves the receipt, drops the funding with a warning so the
+        caller funds again, raises to wait for a later pass, or sends it again, replaced at a
+        higher price when it is priced below the safe gas price, and awaits a receipt for any
+        of its txs. Resent at the ceiling, it raises instead of waiting. A send the node
+        rejects reads the chain once more: "underpriced" replaces it, and a used nonce shows
+        up as one (the wording differs per node, so only "underpriced" is read).
         """
-        if await self._get_receipt(w3, funding.tx_hash) is None:
-            tank = await self._get_gas_tank_address()
+        chain_id = funding.chain_id
+        tank = await self._get_gas_tank_address()
+        ceiling = _gas_price_ceiling(chain_id)
+        underpriced = False
+        for attempt in range(2):
             latest = (await w3.eth.get_block("latest"))["number"]
-            final_nonce = await w3.eth.get_transaction_count(
-                tank, max(0, latest - get_finality_depth(funding.chain_id))
+            final_count = await w3.eth.get_transaction_count(
+                tank, max(0, latest - get_finality_depth(chain_id))
             )
-            # Read the receipt once more: it may have shown up since the first read.
-            if funding.nonce < final_nonce and await self._get_receipt(w3, funding.tx_hash) is None:
-                self._recheck_served(funding.chain_id)
+            count = await w3.eth.get_transaction_count(tank)
+            # Receipts after the nonces: a tx mined in between shows as mined, never as a
+            # used nonce without a receipt.
+            mined = await self._funding_receipt(w3, funding)
+            safe_gas_price = await self._get_safe_gas_price(w3, chain_id)
+            action = _funding_action(
+                funding.latest.gas_price,
+                mined=mined is not None,
+                nonce_used=funding.nonce < count,
+                nonce_final=funding.nonce < final_count,
+                safe_gas_price=safe_gas_price,
+                ceiling=ceiling,
+                underpriced=underpriced,
+            )
+            if mined is not None:
+                self._save_mined(funding, *mined)
+                return
+            if action is FundingAction.VOID:
+                self._recheck_served(chain_id)
                 logger.warning(
                     "Gas funding %s has a final nonce %d but no receipt on chain %d; "
                     "funding deposit %s again",
                     funding.tx_hash,
                     funding.nonce,
-                    funding.chain_id,
+                    chain_id,
                     funding.deposit_id_hex,
                 )
                 self._delete_funding(funding)
                 return
-            if funding.nonce >= await w3.eth.get_transaction_count(tank):
-                await self._resend_lost_fundings(w3, funding.chain_id)
-            elif await self._get_receipt(w3, funding.tx_hash) is None:
+            if action is FundingAction.WAIT:
                 raise ValueError(
                     f"Gas funding {funding.tx_hash} nonce {funding.nonce} is taken but has no "
-                    f"receipt yet on chain {funding.chain_id}; will retry"
+                    f"receipt yet on chain {chain_id}; will retry"
                 )
-        await self._save_funding_receipt(w3, funding)
+            if action is FundingAction.REPLACE:
+                await self._replace_funding(w3, funding, safe_gas_price, gas_limit, is_native)
+            elif attempt:
+                break  # same tx as the first send: a node that already has it rejects it again
+            await self._resend_lost_fundings(w3, chain_id, below=funding.nonce)
+            error = await self._resend_funding(w3, funding)
+            if error is None:
+                break
+            underpriced = "underpriced" in str(error).lower()
+        if action is FundingAction.RESEND_AT_CEILING:
+            log = logger.warning
+            if (chain_id, funding.nonce) not in self._at_ceiling:
+                self._at_ceiling.add((chain_id, funding.nonce))
+                log = logger.critical
+            log(
+                "Gas funding %s at %d wei needs a replacement, but its 10%% bump would pass the "
+                "ceiling %d wei on chain %d (safe gas price %d wei); resent as is, later "
+                "fundings on the chain wait behind it",
+                funding.tx_hash,
+                funding.latest.gas_price,
+                ceiling,
+                chain_id,
+                safe_gas_price,
+            )
+            # Very likely futile while the base fee stays up: end the pass, free the lock.
+            raise ValueError(
+                f"Gas funding {funding.tx_hash} needs a replacement above the ceiling on chain "
+                f"{chain_id}; will retry"
+            )
+        # Any of its txs may mine: an older one that a miner still had, after a replacement.
+        deadline = time.time() + 120
+        while (mined := await self._funding_receipt(w3, funding)) is None:
+            if time.time() >= deadline:
+                raise TimeoutError(f"Gas funding {funding.tx_hash} not mined within 120s")
+            await asyncio.sleep(2)
+        self._save_mined(funding, *mined)
 
-    async def _resend_lost_fundings(self, w3: AsyncWeb3, chain_id: int) -> None:
-        """Send every saved funding the chain hasn't mined again, lowest nonce first.
+    async def _funding_receipt(self, w3: AsyncWeb3, funding: GasFunding):
+        """The index in ``funding.txs`` of the tx with a receipt, and that receipt, or None."""
+        for index, tx in enumerate(funding.txs):
+            receipt = await self._get_receipt(w3, tx.tx_hash)
+            if receipt is not None:
+                return index, receipt
+        return None
+
+    async def _replace_funding(
+        self,
+        w3: AsyncWeb3,
+        funding: GasFunding,
+        safe_gas_price: int,
+        gas_limit: int,
+        is_native: bool,
+    ) -> None:
+        """Sign a replacement at the same nonce and save it, before anything broadcasts it.
+
+        Its value tops the deposit's funded amount up to the gas amount at the safe gas price.
+        """
+        chain_id = funding.chain_id
+        gas_price = min(
+            max(safe_gas_price, _bumped(funding.latest.gas_price)), _gas_price_ceiling(chain_id)
+        )
+        l1_data_fee = await estimate_l1_data_fee(w3, chain_id, is_erc20=not is_native)
+        gas_amount = _gas_amount(chain_id, gas_limit, safe_gas_price, l1_data_fee)
+        value = max(gas_amount - self._funded_amount(funding.deposit_id_hex), 0)
+        signed_tx = await self._accounting.generate_gas_funding_tx(
+            to_deposit_address=funding.recipient,
+            chain_id=chain_id,
+            gas_amount=value,
+            gas_tank_nonce=funding.nonce,
+            gas_price=gas_price,
+        )
+        funding.replacements.append(FundingTx(value, gas_price, _to_hex(signed_tx)))
+        self._save_funding(funding)
+        logger.info(
+            "Gas funding replaced: chain=%d nonce=%d gas_price=%d tx=%s",
+            chain_id,
+            funding.nonce,
+            gas_price,
+            funding.tx_hash,
+        )
+
+    async def _resend_lost_fundings(
+        self, w3: AsyncWeb3, chain_id: int, below: Optional[int] = None
+    ) -> None:
+        """Send every saved funding the chain hasn't mined again, lowest nonce first, up to
+        the nonce ``below`` if given.
 
         A funding is stuck behind a lower nonce the node lost, and one seen mined may have
         been reorged out, so the status doesn't matter, only the gas tank's mined count.
         """
         mined = await w3.eth.get_transaction_count(await self._get_gas_tank_address())
         for funding in self._fundings():
-            if funding.chain_id == chain_id and funding.nonce >= mined:
+            if (
+                funding.chain_id == chain_id
+                and funding.nonce >= mined
+                and (below is None or funding.nonce < below)
+            ):
                 await self._resend_funding(w3, funding)
 
-    async def _resend_funding(self, w3: AsyncWeb3, funding: GasFunding) -> None:
-        """Send a saved funding again. A node that already has it just says so."""
+    async def _resend_funding(self, w3: AsyncWeb3, funding: GasFunding) -> Optional[Exception]:
+        """Send a saved funding's latest tx again, returning the node's error if it rejects it.
+
+        A node that already has it just says so.
+        """
         self._recheck_served(funding.chain_id)
         try:
-            await w3.eth.send_raw_transaction(bytes.fromhex(funding.signed_tx.removeprefix("0x")))
-            logger.info("Gas funding resent: chain=%d tx=%s", funding.chain_id, funding.tx_hash)
+            await w3.eth.send_raw_transaction(
+                bytes.fromhex(funding.latest.signed_tx.removeprefix("0x"))
+            )
         except Exception as exc:
             logger.warning(
                 "Gas funding %s not accepted: %s",
                 funding.tx_hash,
                 redact_urls(exc) or type(exc).__name__,
             )
+            return exc
+        logger.info("Gas funding resent: chain=%d tx=%s", funding.chain_id, funding.tx_hash)
+        return None
 
-    async def _save_funding_receipt(self, w3: AsyncWeb3, funding: GasFunding) -> None:
-        receipt = await self._wait_for_receipt(w3, funding.tx_hash)
+    def _save_mined(self, funding: GasFunding, index: int, receipt) -> None:
+        """Save the receipt of the funding's tx at ``index`` of its txs, the ones after it dropped."""
+        del funding.replacements[index:]
         funding.status = receipt["status"]
         self._save_funding(funding)
         if funding.status != 1:
@@ -751,7 +959,7 @@ class SweepEngine:
         fundings = self._fundings(record.deposit_id_hex)
         if fundings and fundings[-1].status is None:
             async with self._gas_tank_lock:
-                await self._settle_funding(w3, fundings[-1])
+                await self._settle_funding(w3, fundings[-1], gas_limit, is_native)
         funded = self._funded_amount(record.deposit_id_hex)
         if is_native and any(f.status is None for f in self._unsigned_fundings(record)):
             # It may mine during the balance read, and its gas would be swept as deposit.
@@ -781,7 +989,7 @@ class SweepEngine:
             # The operator pays the gas. Over-fund the expected cost: the sweep re-prices
             # after the round is mined, so exact funding could fall short. Headroom ≥ 1
             # and cost ≤ cap make the round positive, and the total stays within the cap.
-            gas_amount = min(gas_limit * gas_price * GAS_FUNDING_HEADROOM + l1_data_fee, gas_cap)
+            gas_amount = _gas_amount(chain_id, gas_limit, gas_price, l1_data_fee)
             gas_amount_fund = gas_amount - funded
             # Hold the gas tank lock through receipt confirmation, so the next funding
             # reads its nonce after this one is mined.
@@ -813,6 +1021,7 @@ class SweepEngine:
                     deposit_id_hex=record.deposit_id_hex,
                     value=gas_amount_fund,
                     signed_tx=_to_hex(gas_tx),
+                    gas_price=gas_price,
                 )
                 self._save_funding(funding)  # before broadcast: a restart resends, never re-funds
                 if record.error:  # an error from before the funding: the record is live again
@@ -821,7 +1030,7 @@ class SweepEngine:
                 self._recheck_served(chain_id)
                 await w3.eth.send_raw_transaction(gas_tx)
                 logger.info("Gas funding broadcast: chain=%d tx=%s", chain_id, funding.tx_hash)
-                await self._save_funding_receipt(w3, funding)
+                self._save_mined(funding, 0, await self._wait_for_receipt(w3, funding.tx_hash))
 
             funded += gas_amount_fund
             record.state = SweepState.GAS_FUNDED
@@ -847,7 +1056,7 @@ class SweepEngine:
         # which still need their gas. The address lock keeps those records from moving.
         reserved = 0
         if is_native:
-            reserved = sum(f.value for f in self._unsigned_fundings(record) if f.status == 1)
+            reserved = sum(f.funded for f in self._unsigned_fundings(record))
         # Nonce before balance: a timed-out sweep mined between the reads leaves this one
         # on a taken nonce (deleted once stale), never on a free nonce with a pre-fee balance.
         nonce = await w3.eth.get_transaction_count(deposit_address)
