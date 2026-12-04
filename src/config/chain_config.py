@@ -40,6 +40,8 @@ class ChainConfig:
     # Expected time between blocks; used to finetune polling and timeouts.
     block_time_seconds: float
     l2_type: L2Type = L2Type.NONE
+    # Alchemy lists native transfers made by contracts ("internal") only on some chains.
+    internal_transfers: bool = False
 
     def __post_init__(self):
         if self.min_sweep_gas_price_wei <= 0:
@@ -102,6 +104,7 @@ def _build_chain_configs() -> Dict[int, ChainConfig]:
             gas_funding_amount_wei=200_000_000_000_000,  # cap: 0.0002 ETH
             min_sweep_gas_price_wei=5_000_000,  # Base's pinned minimum base fee
             l2_type=L2Type.OP_STACK,
+            internal_transfers=True,
         ),
         1: ChainConfig(
             chain_id=1,
@@ -109,6 +112,7 @@ def _build_chain_configs() -> Dict[int, ChainConfig]:
             finality_depth=32,  # one epoch, ~6.4min at 12s blocks
             gas_funding_amount_wei=1_000_000_000_000_000,  # cap: 0.001 ETH, funds an ERC-20 sweep up to ~7.7 gwei
             min_sweep_gas_price_wei=100_000_000,  # 0.1 gwei
+            internal_transfers=True,
         ),
         999: ChainConfig(
             chain_id=999,
@@ -152,6 +156,12 @@ def get_block_time_seconds(chain_id: int) -> float:
     if cfg:
         return cfg.block_time_seconds
     return DEFAULT_BLOCK_TIME_SECONDS
+
+
+def has_internal_transfers(chain_id: int) -> bool:
+    """Whether Alchemy lists native transfers made by contracts on a chain."""
+    cfg = CHAIN_CONFIGS.get(chain_id)
+    return cfg is not None and cfg.internal_transfers
 
 
 def get_finality_depth(chain_id: int) -> int:

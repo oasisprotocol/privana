@@ -3,8 +3,9 @@
 Called from the /deposits/check API route. Coordinates the sweep engine and the
 accounting contract service.
 
-Every asset is claimed by balance: the whole balance of the asset at the
-deposit address is swept and credited, so no tx hash or amount is needed. Each sweep
+Every asset is claimed by transfer: the final transfers of the asset to the deposit
+address since the last credited sweep are swept and credited, so no tx hash or amount is
+needed from the client. Each sweep
 gets a random deposit_id; at most one unfinished sweep exists per asset and address.
 
 The sweep lifecycle runs in a background task so the API responds within
@@ -27,6 +28,7 @@ from src.services.sweep_engine import (
     FinalityProgress,
     SweepCreditPendingError,
     SweepEngine,
+    SweepRecord,
     _to_hex,
 )
 
@@ -81,18 +83,13 @@ class DepositProcessor:
             )
 
     @staticmethod
-    def _deposit_response(
-        status: str,
-        deposit_id_hex: str | None,
-        amount: int | None,
-        token_id_hex: str | None,
-        detail: str | None = None,
-    ) -> Dict:
+    def _deposit_response(status: str, record: SweepRecord, detail: str | None = None) -> Dict:
         resp: Dict = {
             "status": status,
-            "deposit_id": deposit_id_hex,
-            "amount": None if amount is None else str(amount),
-            "token_id": token_id_hex,
+            "deposit_id": record.deposit_id_hex,
+            "amount": None if record.amount is None else str(record.amount),
+            "token_id": record.token_id_hex,
+            "transfers": [{**t, "amount": str(t["amount"])} for t in record.transfers],
         }
         if detail is not None:
             resp["detail"] = detail
@@ -188,9 +185,7 @@ class DepositProcessor:
         if claim.status is BalanceClaimStatus.STARTED:
             sweep = bytes.fromhex(record.deposit_id_hex.removeprefix("0x"))
 
-        deposit = self._deposit_response(
-            "pending", record.deposit_id_hex, claim.amount or record.amount, token_id_hex
-        )
+        deposit = self._deposit_response("pending", record)
         return deposit, sweep
 
     async def _background_sweep(self, deposit_id: bytes) -> None:
@@ -228,18 +223,10 @@ class DepositProcessor:
                     deposit_id_hex,
                     record.sweep_tx_hash,
                 )
-                return self._deposit_response(
-                    "pending", deposit_id_hex, record.amount, record.token_id_hex
-                )
-            return self._deposit_response(
-                "error",
-                deposit_id_hex,
-                record.amount,
-                record.token_id_hex,
-                detail=record.error,
-            )
+                return self._deposit_response("pending", record)
+            return self._deposit_response("error", record, detail=record.error)
 
-        return self._deposit_response("pending", deposit_id_hex, record.amount, record.token_id_hex)
+        return self._deposit_response("pending", record)
 
     async def get_finality_progress(
         self, deposit_id_hex: str, beneficiary: str

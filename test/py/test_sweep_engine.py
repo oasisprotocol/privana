@@ -15,6 +15,7 @@ from fake_chain import (
     FIRST_NONCE,
     REAL_SLEEP,
     START_HEAD,
+    SWEEP_FEE,
     AwaitableValue,
     attach_chain,
     settle,
@@ -84,8 +85,8 @@ def engine(state_dir, mock_accounting):
     )
 
 
-def _plan(engine, token_address=None):
-    """Save the record claim_balance() leaves: a scheduled sweep."""
+def _plan(engine, token_address=None, amount=10**6):
+    """Save the record claim_balance() leaves: a scheduled sweep of ``amount``."""
     engine._save_record(
         SweepRecord(
             deposit_address="0x" + "aa" * 20,
@@ -94,11 +95,29 @@ def _plan(engine, token_address=None):
             beneficiary="0x" + "bb" * 20,
             chain_type="evm",
             version=0,
+            amount=amount,
             token_id_hex="0x" + "11" * 32,
             token_address=token_address,
             deposit_id_hex="0x" + "22" * 32,
         )
     )
+
+
+def _serve_deposit(w3, amount, block=1):
+    """``w3`` serves one deposit of ``amount`` at ``block``, with the head at 1000."""
+    w3.eth.get_block_number = AsyncMock(return_value=1000)
+    transfer = {
+        "hash": "0x" + "ee" * 32,
+        "from": "0x" + "cc" * 20,
+        "blockNum": hex(block),
+        "rawContract": {"value": hex(amount)},
+    }
+
+    async def transfers(_method, params):
+        return {"result": {"transfers": [] if "fromAddress" in params[0] else [transfer]}}
+
+    w3.provider.make_request = AsyncMock(side_effect=transfers)
+    return transfer
 
 
 def test_initial_state_is_idle(engine):
@@ -158,6 +177,9 @@ async def test_sweep_native_full_cycle(engine, mock_accounting):
     mock_accounting.credit_deposit.assert_called_once()
     # State is back to idle (record cleaned up)
     assert engine.get_record_by_deposit_id("0x" + "22" * 32) is None
+    # A record without a scanned block (claimed before the upgrade) leaves the next claim to
+    # start after the sweep, not from block 0.
+    assert engine._load_scanned_block("0x" + "11" * 32, "0x" + "aa" * 20) is None
 
 
 @pytest.mark.asyncio
@@ -464,8 +486,10 @@ def test_malformed_deposit_ids_are_not_found(engine):
 
 
 @pytest.mark.asyncio
-async def test_claim_schedules_the_balance_without_amount_or_nonce(engine):
+async def test_claim_schedules_the_transfers_with_their_amount(engine):
+    """The record carries the transfers it sweeps and their sum, read up to a final block."""
     w3 = AsyncMock()
+    _serve_deposit(w3, 9_000_000)
 
     args = dict(
         deposit_address="0x" + "aa" * 20,
@@ -484,7 +508,16 @@ async def test_claim_schedules_the_balance_without_amount_or_nonce(engine):
         again = await engine.claim_balance(**args)
 
     assert (claim.status, claim.amount) == (BalanceClaimStatus.STARTED, 9_000_000)
-    assert (claim.record.amount, claim.record.sweep_tx) == (None, None)  # decided at signing
+    assert claim.record.amount == 9_000_000
+    assert claim.record.transfers == [
+        {
+            "tx_hash": "0x" + "ee" * 32,
+            "from_address": "0x" + "cc" * 20,
+            "amount": 9_000_000,
+            "block": 1,
+        }
+    ]
+    assert claim.record.scanned_to_block == 1000 - get_finality_depth(84532)
     assert (again.status, again.record.deposit_id_hex) == (
         BalanceClaimStatus.IN_FLIGHT,
         claim.record.deposit_id_hex,
@@ -496,6 +529,7 @@ async def test_claim_during_a_live_sweep_returns_its_deposit_id(engine):
     """A retry for the asset being swept gets its in-flight deposit, not BUSY; a claim
     for another asset at the same address still gets BUSY."""
     w3 = AsyncMock()
+    _serve_deposit(w3, 10**18)
     w3.eth.get_balance = AsyncMock(return_value=10**18)
     args = dict(
         deposit_address="0x" + "aa" * 20,
@@ -525,6 +559,7 @@ async def test_claim_does_not_replace_a_record_when_a_sweep_takes_the_lock_mid_c
     """A sweep that takes the address during the balance read keeps its record: the claim
     returns BUSY, deletes nothing and schedules no second record."""
     w3 = AsyncMock()
+    _serve_deposit(w3, 10**18)
     w3.eth.get_balance = AsyncMock(return_value=10**18)
     args = dict(
         deposit_address="0x" + "aa" * 20,
@@ -556,6 +591,7 @@ async def test_claim_does_not_replace_a_record_when_a_sweep_takes_the_lock_mid_c
 @pytest.mark.asyncio
 async def test_claim_reschedules_a_record_that_failed_before_broadcast(engine):
     w3 = AsyncMock()
+    _serve_deposit(w3, 10**18)
     w3.eth.get_block = AsyncMock(return_value={"number": 1000})
     w3.eth.get_balance = AsyncMock(return_value=10**18)
     args = dict(
@@ -730,6 +766,7 @@ async def test_finality_progress_is_none_when_the_chain_is_not_served(engine):
 @pytest.mark.asyncio
 async def test_claims_made_together_for_one_asset_schedule_a_single_sweep(engine):
     w3 = AsyncMock()
+    _serve_deposit(w3, 10**18)
     w3.eth.get_block = AsyncMock(return_value={"number": 1000})
     w3.eth.get_balance = AsyncMock(return_value=10**18)
     args = dict(
@@ -1017,7 +1054,8 @@ async def test_a_sweep_mined_during_the_reads_leaves_the_next_on_a_taken_nonce(
 ):
     """A sweep that timed out earlier mines while this one reads its nonce and balance: this
     one is signed on the taken nonce, so it can never mine with the stale balance. It is
-    deleted once that nonce is final, never credited, and the asset can be claimed again."""
+    deleted once that nonce is final and never credited. The transfers it claimed are now
+    above the balance, so they are skipped, and a later deposit is claimed on its own."""
     claim = await _claim(engine, "native")
     assert claim.status is BalanceClaimStatus.STARTED
     chain.on_balance_read = lambda: chain.mine_foreign(START_HEAD, native_out=10**17)
@@ -1035,8 +1073,13 @@ async def test_a_sweep_mined_during_the_reads_leaves_the_next_on_a_taken_nonce(
 
     assert engine.get_record_by_deposit_id(claim.record.deposit_id_hex) is None
     assert _credits(mock_accounting) == []
+    assert (await _claim(engine, "native")).status is BalanceClaimStatus.NONE
+
+    chain.deposit(10**17)
+    await chain.advance(chain.head + FINALITY_DEPTH)
     again = await _claim(engine, "native")
     assert again.status is BalanceClaimStatus.STARTED
+    assert again.record.amount == 10**17
 
 
 @pytest.mark.asyncio
@@ -1100,9 +1143,10 @@ async def test_assets_claimed_together_sweep_one_after_the_other_and_are_credite
 FUNDING_CAP = GAS_FUNDING_AMOUNT_WEI[84532]
 
 
-def _funded_record(engine, funded: int) -> SweepRecord:
-    """A native deposit funded by an earlier pass, as recovery finds it on disk."""
-    _plan(engine)
+def _funded_record(engine, chain, funded: int) -> SweepRecord:
+    """A claim of the chain's native deposit, funded by an earlier pass as recovery finds it."""
+    _plan(engine, amount=chain.native)
+    chain.native += funded
     record = engine.get_record_by_deposit_id("0x" + "22" * 32)
     record.state = SweepState.GAS_FUNDED if funded else SweepState.SCHEDULED
     record.gas_funded_sum_wei = funded
@@ -1119,7 +1163,7 @@ async def test_native_credit_leaves_the_funded_amount_after_the_price_falls(
     engine, mock_accounting, chain
 ):
     funded = 5 * SWEEP_GAS_LIMIT_NATIVE * 10**9  # funded at a far higher price
-    record = _funded_record(engine, funded)
+    record = _funded_record(engine, chain, funded)
 
     await engine._fund_gas_and_sign_sweep(record)
 
@@ -1131,7 +1175,7 @@ async def test_native_credit_leaves_the_funded_amount_after_the_price_falls(
 async def test_further_round_tops_the_funded_amount_up_to_the_cap(engine, mock_accounting, chain):
     price = FUNDING_CAP // SWEEP_GAS_LIMIT_NATIVE  # the fee fits the cap, its budget does not
     funded = SWEEP_GAS_LIMIT_NATIVE * price // 2
-    record = _funded_record(engine, funded)
+    record = _funded_record(engine, chain, funded)
     _set_gas_price(chain, price)
 
     await engine._fund_gas_and_sign_sweep(record)
@@ -1151,7 +1195,7 @@ async def test_further_round_tops_the_funded_amount_up_to_the_cap(engine, mock_a
 async def test_native_sweep_leaves_the_gas_of_a_waiting_token_sweep(engine, mock_accounting, chain):
     """A token sweep that ended its pass after funding still needs that gas."""
     native_funded, token_funded = 10**14, 4 * 10**13  # native covers its fee: no round
-    record = _funded_record(engine, native_funded)
+    record = _funded_record(engine, chain, native_funded)
     token = SweepRecord.from_dict(
         {
             **record.to_dict(),
@@ -1162,6 +1206,7 @@ async def test_native_sweep_leaves_the_gas_of_a_waiting_token_sweep(engine, mock
         }
     )
     engine._save_record(token)
+    chain.native += token_funded
 
     await engine._fund_gas_and_sign_sweep(record)
 
@@ -1174,7 +1219,7 @@ async def test_native_sweep_leaves_the_gas_of_a_waiting_token_sweep(engine, mock
 async def test_fee_above_the_cap_ends_the_pass_without_funding_or_error(
     engine, mock_accounting, chain, caplog, funded
 ):
-    record = _funded_record(engine, funded)
+    record = _funded_record(engine, chain, funded)
     _set_gas_price(chain, FUNDING_CAP // SWEEP_GAS_LIMIT_NATIVE + 1)
 
     await engine.sweep(_id_bytes(record))  # returns: recovery retries it
@@ -1195,7 +1240,7 @@ async def test_fee_above_the_cap_ends_the_pass_without_funding_or_error(
 async def test_fee_rising_during_the_round_ends_the_pass_for_the_next_round(
     engine, mock_accounting, chain
 ):
-    record = _funded_record(engine, 0)
+    record = _funded_record(engine, chain, 0)
     fund = mock_accounting.generate_gas_funding_tx.side_effect
 
     async def fund_then_price_triples(**kwargs):
@@ -1228,10 +1273,92 @@ async def test_fee_rising_during_the_round_ends_the_pass_for_the_next_round(
 @pytest.mark.asyncio
 async def test_l1_fee_rising_during_the_round_ends_the_pass(engine, mock_accounting, chain):
     """The L1 data fee is read again after the round, not reused from before the wait."""
-    record = _funded_record(engine, 0)
+    record = _funded_record(engine, chain, 0)
 
     with patch(L2_FEE_PATCH, new_callable=AsyncMock, side_effect=[0, 10**14]):
         await engine._fund_gas_and_sign_sweep(record)
 
     mock_accounting.generate_sweep_native.assert_not_called()
     assert engine.get_record_by_deposit_id(record.deposit_id_hex).state is SweepState.GAS_FUNDED
+
+
+@pytest.mark.asyncio
+async def test_credited_transfers_are_never_claimed_again(engine, mock_accounting, chain):
+    """A deposit landing during a sweep is not in it; once the sweep is credited, the next
+    claim sweeps only that deposit."""
+    first, task = await _start(engine, "erc20")
+    chain.deposit(5 * 10**6, native=False)  # at the head, not final yet
+    chain.mine(chain.sweeps[0], block=START_HEAD)
+    await chain.advance(START_HEAD + FINALITY_DEPTH)
+    await task
+
+    assert [t["amount"] for t in first.transfers] == [1000 * 10**6]
+    assert _credits(mock_accounting) == [(_id_bytes(first), 1000 * 10**6)]
+    second = await _claim(engine, "erc20")
+    assert second.status is BalanceClaimStatus.STARTED
+    assert [t["amount"] for t in second.record.transfers] == [5 * 10**6]
+    assert second.record.amount == 5 * 10**6
+
+
+@pytest.mark.asyncio
+async def test_gas_funding_is_not_claimed_as_a_deposit(engine, mock_accounting, chain):
+    """Our gas funding lands in the same blocks as the next deposit; only the deposit is
+    swept and credited."""
+    first, task = await _start(engine, "native")  # funded at the head
+    chain.deposit(10**17)  # also at the head
+    chain.mine(chain.sweeps[0], block=START_HEAD)
+    await chain.advance(START_HEAD + FINALITY_DEPTH)
+    await task
+
+    assert _credits(mock_accounting) == [(_id_bytes(first), 10**18)]
+    second = await _claim(engine, "native")
+    assert second.record.amount == 10**17
+
+
+@pytest.mark.asyncio
+async def test_a_deposit_after_funds_left_the_address_is_claimed_alone(
+    engine, mock_accounting, chain
+):
+    """Without a scan file (first claim after an upgrade), transfers before the address's
+    last outgoing transfer are taken as gone: only the later deposit is claimed."""
+    chain.mine_foreign(500, native_out=chain.native - SWEEP_FEE)  # an earlier sweep or withdraw
+    chain.deposit(10**17, block=600)
+
+    claim = await _claim(engine, "native")
+
+    assert claim.status is BalanceClaimStatus.STARTED
+    assert [t["amount"] for t in claim.record.transfers] == [10**17]
+
+
+@pytest.mark.asyncio
+async def test_a_withdraw_after_a_credited_sweep_does_not_strand_later_deposits(
+    engine, mock_accounting, chain
+):
+    first, task = await _start(engine, "erc20")
+    chain.mine(chain.sweeps[0], block=START_HEAD)
+    await chain.advance(START_HEAD + FINALITY_DEPTH)
+    await task
+    chain.deposit(7 * 10**6, native=False, block=START_HEAD + 1)
+    chain.token -= 7 * 10**6  # emergency withdraw of it
+    chain._log_transfer("erc20", 7 * 10**6, START_HEAD + 2, DEPOSIT_ADDRESS, "0x" + "dd" * 20)
+    chain.deposit(3 * 10**6, native=False, block=START_HEAD + 3)
+    await chain.advance(START_HEAD + 3 + FINALITY_DEPTH)
+
+    assert (await _claim(engine, "erc20")).status is BalanceClaimStatus.NONE
+    again = await _claim(engine, "erc20")
+    assert [t["amount"] for t in again.record.transfers] == [3 * 10**6]
+
+
+@pytest.mark.asyncio
+async def test_a_claim_racing_a_credit_does_not_reclaim_its_transfers(engine, chain):
+    read_balance = engine._get_balance
+
+    async def credit_lands_during_the_read(*args):
+        engine._save_scanned_block(NATIVE_TOKEN, DEPOSIT_ADDRESS, START_HEAD)
+        return await read_balance(*args)
+
+    engine._save_scanned_block(NATIVE_TOKEN, DEPOSIT_ADDRESS, 0)
+    with patch.object(engine, "_get_balance", credit_lands_during_the_read):
+        claim = await _claim(engine, "native")
+
+    assert claim.status is BalanceClaimStatus.NONE

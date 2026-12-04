@@ -374,6 +374,14 @@
               }
             ],
             "title": "Token Id"
+          },
+          "transfers": {
+            "description": "Transfers the sweep moves, adding up to amount. Empty once credited.",
+            "items": {
+              "$ref": "#/components/schemas/DepositTransfer"
+            },
+            "title": "Transfers",
+            "type": "array"
           }
         },
         "required": [
@@ -401,6 +409,35 @@
           "required"
         ],
         "title": "DepositFinalityProgress",
+        "type": "object"
+      },
+      "DepositTransfer": {
+        "description": "A transfer to the deposit address that a sweep moves.",
+        "properties": {
+          "amount": {
+            "title": "Amount",
+            "type": "string"
+          },
+          "block": {
+            "title": "Block",
+            "type": "integer"
+          },
+          "from_address": {
+            "title": "From Address",
+            "type": "string"
+          },
+          "tx_hash": {
+            "title": "Tx Hash",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tx_hash",
+          "from_address",
+          "amount",
+          "block"
+        ],
+        "title": "DepositTransfer",
         "type": "object"
       },
       "ExpiredLocksResponse": {
