@@ -1,5 +1,6 @@
 """Tests for accounting API routes."""
 
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -10,7 +11,9 @@ from web3.exceptions import ContractCustomError
 
 import src.api.routes as routes
 import src.auth.dependencies as auth_dependencies
+from src.auth.auth_token_service import AuthTokenService
 from src.config.chain_config import get_finality_depth
+from src.crypto.deoxysii import AEAD
 from src.models.private_read import PrivateReadAuth
 from src.services.accounting_contract import SubmissionOutcomeUnknownError, SubmissionResult
 from src.services.deposit_processor import DepositProcessor
@@ -38,6 +41,7 @@ def _make_authed_client(monkeypatch) -> TestClient:
         return PrivateReadAuth(token=b"\x00" * 65, user_address=BENEFICIARY)
 
     app.dependency_overrides[routes._require_resolved_private_read_auth] = _override_auth
+    app.dependency_overrides[routes._require_caller] = lambda: BENEFICIARY
     return TestClient(app)
 
 
@@ -409,76 +413,51 @@ def test_get_total_locked_balance_route_passes_token_and_echoes_user(monkeypatch
     mock_service.get_total_locked_balance.assert_awaited_once_with(token, TOKEN_ID_HEX)
 
 
-def test_deposit_status_route_resolves_siwe_token_user(monkeypatch) -> None:
-    raw_token = b"\x12\x34\x56"
-    resolved_user = "0x" + "33" * 20
+def _siwe_token(monkeypatch, valid_for: int) -> str:
+    """A real SIWE token for BENEFICIARY that expires `valid_for` seconds from now."""
+    tokens = AuthTokenService()
+    tokens._aead = AEAD(b"\x07" * 32)
+    monkeypatch.setattr(routes, "get_auth_token_service", lambda: tokens)
+    return tokens.create_and_encrypt("localhost", BENEFICIARY, int(time.time()) + valid_for).hex()
 
+
+def _status_route_mocks(monkeypatch) -> tuple[MagicMock, MagicMock]:
     mock_service = MagicMock()
-    mock_service.resolve_address_from_token = AsyncMock(return_value=resolved_user)
+    mock_service.resolve_address_from_token = AsyncMock(return_value=CHECKSUM_BENEFICIARY)
     monkeypatch.setattr(routes, "_service", mock_service)
 
     mock_processor = MagicMock(spec=DepositProcessor)
     mock_processor.get_deposit_status = MagicMock(
-        return_value={
-            "status": "pending",
-            "deposit_id": DEPOSIT_ID_HEX,
-            "amount": "50000000",
-            "token_address": "0x" + "cc" * 20,
-        }
+        return_value={"status": "credited", "deposit_id": DEPOSIT_ID_HEX}
     )
-    mock_processor.get_finality_progress = AsyncMock(return_value=None)
     monkeypatch.setattr(routes, "get_deposit_processor", lambda: mock_processor)
+    return mock_service, mock_processor
 
-    client = _make_client()
-    response = client.get(
+
+def test_deposit_status_route_authenticates_siwe_token_without_a_chain_read(monkeypatch) -> None:
+    """Clients poll this route, and it only reads the caller's own sweep record."""
+    mock_service, mock_processor = _status_route_mocks(monkeypatch)
+
+    response = _make_client().get(
         f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}",
-        headers={"X-SIWE-Token": "0x123456"},
+        headers={"X-SIWE-Token": _siwe_token(monkeypatch, valid_for=60)},
     )
 
     assert response.status_code == 200
-    mock_service.resolve_address_from_token.assert_awaited_once_with(raw_token)
-    mock_processor.get_deposit_status.assert_called_once_with(DEPOSIT_ID_HEX, resolved_user)
-
-
-def test_deposit_status_route_rejects_empty_siwe_token(monkeypatch) -> None:
-    mock_service = MagicMock()
-    mock_service.resolve_address_from_token = AsyncMock()
-    monkeypatch.setattr(routes, "_service", mock_service)
-
-    mock_processor = MagicMock(spec=DepositProcessor)
-    monkeypatch.setattr(routes, "get_deposit_processor", lambda: mock_processor)
-
-    client = _make_client()
-    response = client.get(
-        f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}",
-        headers={"X-SIWE-Token": "0x"},
-    )
-
-    assert response.status_code == 401
-    assert response.json()["detail"] == "Invalid or expired SIWE token"
     mock_service.resolve_address_from_token.assert_not_called()
-    mock_processor.get_deposit_status.assert_not_called()
+    mock_processor.get_deposit_status.assert_called_once_with(DEPOSIT_ID_HEX, CHECKSUM_BENEFICIARY)
 
 
-def test_deposit_status_route_rejects_zero_siwe_user(monkeypatch) -> None:
-    mock_service = MagicMock()
-    mock_service.resolve_address_from_token = AsyncMock(
-        return_value="0x0000000000000000000000000000000000000000"
-    )
-    monkeypatch.setattr(routes, "_service", mock_service)
+def test_deposit_status_route_rejects_expired_or_empty_siwe_token(monkeypatch) -> None:
+    _, mock_processor = _status_route_mocks(monkeypatch)
 
-    mock_processor = MagicMock(spec=DepositProcessor)
-    monkeypatch.setattr(routes, "get_deposit_processor", lambda: mock_processor)
-
-    client = _make_client()
-    response = client.get(
-        f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}",
-        headers={"X-SIWE-Token": "0x1234"},
-    )
-
-    assert response.status_code == 401
-    assert response.json()["detail"] == "Invalid or expired SIWE token"
-    mock_service.resolve_address_from_token.assert_awaited_once_with(b"\x12\x34")
+    for token in (_siwe_token(monkeypatch, valid_for=-60), "0x"):
+        response = _make_client().get(
+            f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}",
+            headers={"X-SIWE-Token": token},
+        )
+        assert response.status_code == 401
+        assert response.json()["detail"] == "Invalid or expired SIWE token"
     mock_processor.get_deposit_status.assert_not_called()
 
 

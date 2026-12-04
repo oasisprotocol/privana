@@ -8,10 +8,11 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from eth_abi import encode
+from eth_account import Account
 from hexbytes import HexBytes
 from web3 import AsyncWeb3, Web3
 from web3.exceptions import ContractLogicError
-from web3.providers import AsyncHTTPProvider
+from web3.providers import AsyncBaseProvider, AsyncHTTPProvider
 
 import src.services.accounting_contract as accounting_contract
 import src.services.rpc_identity as rpc_identity
@@ -1060,6 +1061,7 @@ async def test_set_auth_token_enc_key_rejects_wrong_key_length() -> None:
 def _make_service_with_confidential_reader(contract: MagicMock) -> AccountingContractService:
     service = AccountingContractService.__new__(AccountingContractService)
     service._get_confidential_reader_contract = AsyncMock(return_value=contract)
+    service._signed_query = {"from": USER_A}
     return service
 
 
@@ -1081,6 +1083,9 @@ async def test_generate_sweep_native_calls_view_function() -> None:
     assert result == expected_bytes
     contract.functions.generateSweepNativeTransfer.assert_called_once_with(
         Web3.to_checksum_address(beneficiary), 0, 1, 84532, 1000, 0, 1_000_000_000
+    )
+    contract.functions.generateSweepNativeTransfer.return_value.call.assert_awaited_once_with(
+        service._signed_query
     )
 
 
@@ -1111,6 +1116,9 @@ async def test_generate_sweep_erc20_calls_view_function() -> None:
         5,
         1_000_000_000,
     )
+    contract.functions.generateSweepERC20Transfer.return_value.call.assert_awaited_once_with(
+        service._signed_query
+    )
 
 
 @pytest.mark.asyncio
@@ -1129,6 +1137,9 @@ async def test_generate_gas_funding_tx_calls_view_function() -> None:
     assert result == expected_bytes
     contract.functions.generateGasFundingTx.assert_called_once_with(
         Web3.to_checksum_address(to_addr), 84532, 10_000, 42, 1_000_000_000
+    )
+    contract.functions.generateGasFundingTx.return_value.call.assert_awaited_once_with(
+        service._signed_query
     )
 
 
@@ -1315,6 +1326,61 @@ async def test_accounting_reads_pause_while_sapphire_fails_its_identity_check(mo
     await rpc_identity.reverify_chain_rpc_urls(service.settings)
 
     assert await service.get_gas_price(VERIFIED_CHAIN) == 10**9
+
+
+class _RecordingProvider(AsyncBaseProvider):
+    """Records each RPC and answers it; `eth_call` reverts."""
+
+    _RESULTS = {
+        "oasis_callDataPublicKey": {"epoch": 1, "key": "0x" + "11" * 32},
+        "eth_chainId": hex(SAPPHIRE_CHAIN),
+        "eth_blockNumber": "0x10",
+        "eth_getTransactionCount": "0x0",
+        "eth_getBlockByNumber": {"hash": "0x" + "ab" * 32},
+    }
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.requests: list[tuple[str, Any]] = []
+
+    async def make_request(self, method: str, params: Any) -> Any:
+        self.requests.append((method, params))
+        if method == "eth_call":
+            return {"jsonrpc": "2.0", "id": 1, "error": {"code": 3, "message": "reverted"}}
+        return {"jsonrpc": "2.0", "id": 1, "result": self._RESULTS[method]}
+
+
+@pytest.mark.asyncio
+async def test_only_rofl_views_are_signed_queries(monkeypatch) -> None:
+    """A signed query costs three RPCs on top of the call. The contract takes the user
+    from the SIWE token, so only the views that check `msg.sender` are signed."""
+    provider = _RecordingProvider()
+    monkeypatch.setattr(accounting_module, "make_async_web3", lambda *_: AsyncWeb3(provider))
+    signer = Account.create()
+    monkeypatch.setenv("SAPPHIRE_VIEW_PRIVATE_KEY", signer.key.hex())
+    service = _pre_init_service({}, sapphire_rpc_url=SAPPHIRE_URL)
+
+    def sent() -> list[str]:
+        return [method for method, _ in provider.requests if method != "eth_chainId"]
+
+    def call() -> dict[str, Any]:
+        return next(params[0] for method, params in provider.requests if method == "eth_call")
+
+    with pytest.raises(ContractLogicError):
+        await service.get_history(0, 10, b"\x33" * 32)
+    assert sent() == ["oasis_callDataPublicKey", "eth_call"]
+    assert "from" not in call()
+
+    provider.requests.clear()
+    with pytest.raises(ContractLogicError):
+        await service.generate_sweep_native(USER_A, "evm", 0, 84532, 1, 0, 1)
+    assert sent() == [
+        "eth_blockNumber",
+        "eth_getTransactionCount",
+        "eth_getBlockByNumber",
+        "eth_call",
+    ]
+    assert call()["from"] == signer.address
 
 
 @pytest.mark.asyncio

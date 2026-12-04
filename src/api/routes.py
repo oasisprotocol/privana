@@ -251,7 +251,7 @@ def _require_caller(
     authorization: Optional[str] = Header(None, alias="Authorization"),
     token: Optional[str] = Header(None, alias=_SIWE_TOKEN_HEADER),
 ) -> str:
-    """Authenticate the caller of a rate-limited route.
+    """Authenticate the caller and return their address.
 
     The token never reaches the contract here, so its expiry is checked locally.
     """
@@ -525,14 +525,13 @@ async def check_deposit(
 @router.get("/deposits/status/{deposit_id}", response_model=DepositCheckResponse)
 async def get_deposit_status(
     deposit_id: str,
-    auth: PrivateReadAuth = Depends(_require_resolved_private_read_auth),
+    beneficiary: str = Depends(_require_caller),
 ) -> DepositCheckResponse:
     """Poll deposit status by deposit_id.
 
     Returns credited/pending/error based on sweep state.
     Falls through to on-chain check when no in-memory record exists.
     """
-    beneficiary = auth.user_address
     deposit_id_hex = _normalise_hex(deposit_id)
 
     processor = get_deposit_processor()
