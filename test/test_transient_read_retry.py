@@ -26,11 +26,14 @@ async def test_raises_after_exhausting_attempts():
     async def factory():
         raise ConnectionError("rpc dropped")
 
+    sleep = AsyncMock()
     with (
-        patch("src.services.accounting_contract.asyncio.sleep", AsyncMock()),
+        patch("src.services.accounting_contract.asyncio.sleep", sleep),
         pytest.raises(ConnectionError),
     ):
         await _call_with_transient_retry(factory, op="balanceOf")
+    # rofl-proxy cuts a reply that stays idle for 30 s.
+    assert sum(call.args[0] for call in sleep.await_args_list) < 30
 
 
 @pytest.mark.asyncio
