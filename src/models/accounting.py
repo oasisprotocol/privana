@@ -642,6 +642,15 @@ class DepositFinalityProgress(BaseModel):
     )
 
 
+class DepositTransfer(BaseModel):
+    """A transfer to the deposit address that a sweep moves."""
+
+    tx_hash: str
+    from_address: str
+    amount: str
+    block: int
+
+
 class DepositCheckResponse(BaseModel):
     """Response for deposit check status."""
 
@@ -650,6 +659,10 @@ class DepositCheckResponse(BaseModel):
     amount: str | None = None
     token_id: str | None = None
     detail: str | None = None
+    transfers: list[DepositTransfer] = Field(
+        default_factory=list,
+        description="Transfers the sweep moves, adding up to amount. Empty once credited.",
+    )
     finality: DepositFinalityProgress | None = Field(
         default=None,
         description=(
