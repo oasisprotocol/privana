@@ -220,7 +220,7 @@ Per-chain gas prices (`setGasPrice`, gated by `onlyROFL`) are kept in sync by `s
 ### Deposit Flow
 
 1. User authenticates with SIWE (`/auth/login`); receives an opaque `siweToken`.
-2. User calls `getDepositAddress(chainType, version, siweToken)` (signed view call) → receives a per-user EVM address derived deterministically from a Sapphire-generated master key.
+2. User calls `getDepositAddress(chainType, version, siweToken)` (encrypted view call) → receives a per-user EVM address derived deterministically from a Sapphire-generated master key.
 3. User sends funds to that address on the source chain.
 4. User POSTs `/deposits/check` with `(chain_id, tx_hash, amount, log_index, version)`.
 5. ROFL verifies the deposit (see [Deposit Verification](#deposit-verification)), then runs the **sweep state machine** in the background:
