@@ -19,6 +19,7 @@ from web3.constants import ADDRESS_ZERO
 from web3.contract import AsyncContract
 from web3.exceptions import ContractLogicError
 from web3.middleware import SignAndSendRawMiddlewareBuilder
+from web3.types import TxParams
 
 from src.abi.accounting import ACCOUNTING_ABI
 from src.abi.accounting_siwe_auth import ACCOUNTING_SIWE_AUTH_ABI
@@ -92,7 +93,8 @@ def _to_checksum(address: str) -> ChecksumAddress:
     return Web3.to_checksum_address(address)
 
 
-_TRANSIENT_READ_ATTEMPTS = 10
+# The backoff ends within seconds: rofl-proxy cuts a reply that stays idle for 30 s.
+_TRANSIENT_READ_ATTEMPTS = 3
 _TRANSIENT_READ_BACKOFF_SEC = 1.0
 
 
@@ -188,6 +190,7 @@ class AccountingContractService:
 
         self._confidential_reader_w3: Optional[AsyncWeb3] = None
         self._confidential_contract_reader: Optional[AsyncContract] = None
+        self._signed_query: TxParams = {}
         self._deposit_address: Optional[str] = None
         self._siwe_domain: Optional[str] = None
         self._siwe_auth_address: Optional[ChecksumAddress] = None
@@ -468,7 +471,9 @@ class AccountingContractService:
         w3 = make_async_web3(self.sapphire_rpc_url, self.settings.sapphire_rpc_headers)
         w3.middleware_onion.add(SignAndSendRawMiddlewareBuilder.build(account))
         wrapped_w3 = sapphire.wrap(w3, account)
-        wrapped_w3.eth.default_account = account.address
+        # sapphirepy signs a query only when it names `from`, at three more RPCs per read.
+        # Only the onlyROFLQuery views pass it: token reads take the user from the token.
+        self._signed_query = {"from": account.address}
 
         self._confidential_reader_w3 = wrapped_w3
         self._confidential_contract_reader = wrapped_w3.eth.contract(
@@ -767,7 +772,7 @@ class AccountingContractService:
         contract = await self._get_confidential_reader_contract()
         signed_tx = await contract.functions.generateSweepNativeTransfer(
             user, chain_type_enum.value, version, chain_id, amount, nonce, gas_price
-        ).call()
+        ).call(self._signed_query)
         return signed_tx
 
     async def generate_sweep_erc20(
@@ -788,7 +793,7 @@ class AccountingContractService:
         contract = await self._get_confidential_reader_contract()
         signed_tx = await contract.functions.generateSweepERC20Transfer(
             user, chain_type_enum.value, version, chain_id, token_addr, amount, nonce, gas_price
-        ).call()
+        ).call(self._signed_query)
         return signed_tx
 
     async def generate_gas_funding_tx(
@@ -804,7 +809,7 @@ class AccountingContractService:
         contract = await self._get_confidential_reader_contract()
         signed_tx = await contract.functions.generateGasFundingTx(
             to_addr, chain_id, gas_amount, gas_tank_nonce, gas_price
-        ).call()
+        ).call(self._signed_query)
         return signed_tx
 
     # ------------------------------------------------------------------
@@ -1559,8 +1564,8 @@ class AccountingContractService:
             self._require_hex(token_id, "token_id", expected_len=32) for token_id in token_ids_raw
         ]
 
-        # Each balanceOf is a signed query costing several serial RPC round trips,
-        # so read all tokens concurrently instead of one after another.
+        # Each balanceOf is its own RPC round trip, so read all tokens concurrently
+        # instead of one after another.
         balances = await asyncio.gather(
             *(self._balance_entry(token_id, siwe_token) for token_id in token_ids)
         )
