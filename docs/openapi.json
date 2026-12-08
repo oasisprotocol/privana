@@ -355,7 +355,7 @@
             "description": "Pending deposits only, from GET /deposits/status. Null until the sweep tx is signed, or when the chain can't be read."
           },
           "incoming_txes": {
-            "description": "Transfers the sweep moves, adding up to amount. Empty once credited.",
+            "description": "Transfers the sweep moves, adding up to amount. Kept once credited when this ROFL credited the deposit and its storage is intact.",
             "items": {
               "$ref": "#/components/schemas/DepositIncomingTx"
             },

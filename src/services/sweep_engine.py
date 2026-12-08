@@ -22,7 +22,8 @@ State machine per deposit (one record per token and deposit address, with a rand
 
 Each claim sweeps the transfers to the deposit address since the last credited sweep, up to
 a block finality_depth below the head, and saves them on the record. A per-token and address
-scan file keeps the last block a credited sweep covered, so no transfer is swept twice.
+scan file keeps the last block a credited sweep covered, so no transfer is swept twice, and
+the incoming txes of each credited deposit for /deposits/status after the record is gone.
 
 State persisted to JSON files so sweeps survive ROFL restarts.
 """
@@ -439,18 +440,51 @@ class SweepEngine:
         address = deposit_address.lower().removeprefix("0x")
         return self._state_dir / f"scan_{token}_{address}.json"
 
-    def _load_scanned_block(self, token_id_hex: str, deposit_address: str) -> Optional[int]:
-        """Last block a credited sweep of this token and address covered; None before one."""
+    def _load_scan(self, token_id_hex: str, deposit_address: str) -> dict:
+        """Scan file of this token and address: ``scanned_to_block``, the last block a credited
+        sweep covered, and ``incoming_txes`` with the beneficiary and txes of each credited
+        deposit_id. Empty before one."""
         path = self._scan_path(token_id_hex, deposit_address)
         if not path.exists():
-            return None
-        return json.loads(path.read_text())["scanned_to_block"]
+            return {}
+        return json.loads(path.read_text())
 
-    def _save_scanned_block(self, token_id_hex: str, deposit_address: str, block: int) -> None:
+    def _load_scanned_block(self, token_id_hex: str, deposit_address: str) -> Optional[int]:
+        return self._load_scan(token_id_hex, deposit_address).get("scanned_to_block")
+
+    def _save_scanned_block(
+        self,
+        token_id_hex: str,
+        deposit_address: str,
+        block: int,
+        credited: Optional[SweepRecord] = None,
+    ) -> None:
+        """Move the cursor to ``block`` and keep the incoming txes of the ``credited`` sweep."""
+        scan = self._load_scan(token_id_hex, deposit_address)
+        scan["scanned_to_block"] = block
+        incoming_txes = scan.setdefault("incoming_txes", {})
+        if credited is not None:
+            incoming_txes[credited.deposit_id_hex.lower()] = {
+                "beneficiary": credited.beneficiary,
+                "txes": credited.transfers,
+            }
         path = self._scan_path(token_id_hex, deposit_address)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"scanned_to_block": block}))
+        tmp.write_text(json.dumps(scan))
         os.replace(str(tmp), str(path))
+
+    def get_credited_incoming_txes(
+        self, deposit_id_hex: str, beneficiary: str
+    ) -> Optional[list[dict]]:
+        """Incoming txes of a credited deposit of ``beneficiary``, if this ROFL credited it."""
+        for path in self._state_dir.glob("scan_*.json"):
+            credited = json.loads(path.read_text()).get("incoming_txes", {})
+            entry = credited.get(deposit_id_hex.lower())
+            if entry is not None:
+                if entry["beneficiary"].lower() != beneficiary.lower():
+                    return None
+                return entry["txes"]
+        return None
 
     async def _get_balance(
         self, w3: AsyncWeb3, token_address: Optional[str], holder: str, block="latest"
@@ -706,7 +740,10 @@ class SweepEngine:
                 )
                 if record.scanned_to_block:  # 0 on a record claimed before transfers were saved
                     self._save_scanned_block(
-                        record.token_id_hex, record.deposit_address, record.scanned_to_block
+                        record.token_id_hex,
+                        record.deposit_address,
+                        record.scanned_to_block,
+                        credited=record,
                     )
 
                 # Only clean up on full success — partial failures (sweep ok, credit failed)

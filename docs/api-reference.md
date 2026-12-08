@@ -146,7 +146,8 @@ The response is a list of the in-flight deposits, each with `status="pending"`, 
 
 A check without `token_id` reads all balances and starts one sweep per asset that
 has something to claim; an address runs its sweeps one after another. Poll
-`GET /deposits/status/{deposit_id}` for each returned id.
+`GET /deposits/status/{deposit_id}` for each returned id. A credited deposit keeps its
+`incoming_txes` in the response while the ROFL's storage has them; otherwise the list is empty.
 
 Native sweeps are paid for by the operator: gas is funded to the deposit address for each claim,
 and whatever it leaves behind stays at the address and is never credited.

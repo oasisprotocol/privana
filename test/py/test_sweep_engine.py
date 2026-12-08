@@ -1298,6 +1298,12 @@ async def test_credited_transfers_are_never_claimed_again(engine, mock_accountin
     assert second.status is BalanceClaimStatus.STARTED
     assert [t["amount"] for t in second.record.transfers] == [5 * 10**6]
     assert second.record.amount == 5 * 10**6
+    # The record is gone, the scan file still maps the deposit to its incoming txes.
+    assert engine.get_record_by_deposit_id(first.deposit_id_hex) is None
+    assert engine.get_credited_incoming_txes(first.deposit_id_hex, first.beneficiary) == (
+        first.transfers
+    )
+    assert engine.get_credited_incoming_txes(first.deposit_id_hex, "0x" + "ee" * 20) is None
 
 
 @pytest.mark.asyncio

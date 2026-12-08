@@ -469,6 +469,13 @@ def test_deposit_status_credited_on_chain(monkeypatch) -> None:
 
     mock_processor = MagicMock(spec=DepositProcessor)
     mock_processor.get_deposit_status = MagicMock(return_value=None)
+    incoming_tx = {
+        "tx_hash": "0x" + "ab" * 32,
+        "from_address": "0x" + "cd" * 20,
+        "amount": "50000000",
+        "block": 7,
+    }
+    mock_processor.get_credited_incoming_txes = MagicMock(return_value=[incoming_tx])
     monkeypatch.setattr(routes, "get_deposit_processor", lambda: mock_processor)
 
     client = _make_authed_client(monkeypatch)
@@ -478,6 +485,7 @@ def test_deposit_status_credited_on_chain(monkeypatch) -> None:
     body = response.json()
     assert body["status"] == "credited"
     assert body["deposit_id"] == DEPOSIT_ID_HEX
+    assert body["incoming_txes"] == [incoming_tx]
 
 
 def test_deposit_status_pending_in_memory(monkeypatch) -> None:

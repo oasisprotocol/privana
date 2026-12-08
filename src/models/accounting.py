@@ -661,7 +661,10 @@ class DepositCheckResponse(BaseModel):
     detail: str | None = None
     incoming_txes: list[DepositIncomingTx] = Field(
         default_factory=list,
-        description="Transfers the sweep moves, adding up to amount. Empty once credited.",
+        description=(
+            "Transfers the sweep moves, adding up to amount. Kept once credited when this "
+            "ROFL credited the deposit and its storage is intact."
+        ),
     )
     finality: DepositFinalityProgress | None = Field(
         default=None,

@@ -550,7 +550,12 @@ async def get_deposit_status(
         deposit_id_bytes = bytes.fromhex(deposit_id_hex.removeprefix("0x"))
         is_processed = await _service.is_deposit_processed(deposit_id_bytes)
         if is_processed:
-            return DepositCheckResponse(status="credited", deposit_id=deposit_id_hex)
+            return DepositCheckResponse(
+                status="credited",
+                deposit_id=deposit_id_hex,
+                incoming_txes=processor.get_credited_incoming_txes(deposit_id_hex, beneficiary)
+                or [],
+            )
     except Exception:
         logger.exception("Failed to check deposit status on-chain for %s", deposit_id_hex)
         raise HTTPException(status_code=500, detail="Failed to check deposit status")

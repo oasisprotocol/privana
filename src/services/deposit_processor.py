@@ -228,6 +228,15 @@ class DepositProcessor:
 
         return self._deposit_response("pending", record)
 
+    def get_credited_incoming_txes(
+        self, deposit_id_hex: str, beneficiary: str
+    ) -> list[Dict] | None:
+        """Incoming txes of a credited deposit whose record is gone, if this ROFL kept them."""
+        incoming_txes = self._sweep.get_credited_incoming_txes(deposit_id_hex, beneficiary)
+        if incoming_txes is None:
+            return None
+        return [{**t, "amount": str(t["amount"])} for t in incoming_txes]
+
     async def get_finality_progress(
         self, deposit_id_hex: str, beneficiary: str
     ) -> FinalityProgress | None:
