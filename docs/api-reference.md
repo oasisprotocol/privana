@@ -136,7 +136,7 @@ checked. Each transfer is swept once. Because nothing about the
 deposit has to be known, a client can call it when the user logs in and again periodically.
 
 The response is a list of the in-flight deposits, each with `status="pending"`, a
-`deposit_id`, the `amount`, the `token_id` and the `transfers` that add up to the amount
+`deposit_id`, the `amount`, the `token_id` and the `incoming_txes` that add up to the amount
 (`tx_hash`, `from_address`, `amount`, `block`).
 
 - `202`: the list is not empty — a sweep was started, or the one already in flight is

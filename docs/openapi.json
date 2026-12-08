@@ -354,6 +354,14 @@
             ],
             "description": "Pending deposits only, from GET /deposits/status. Null until the sweep tx is signed, or when the chain can't be read."
           },
+          "incoming_txes": {
+            "description": "Transfers the sweep moves, adding up to amount. Empty once credited.",
+            "items": {
+              "$ref": "#/components/schemas/DepositIncomingTx"
+            },
+            "title": "Incoming Txes",
+            "type": "array"
+          },
           "status": {
             "enum": [
               "credited",
@@ -374,14 +382,6 @@
               }
             ],
             "title": "Token Id"
-          },
-          "transfers": {
-            "description": "Transfers the sweep moves, adding up to amount. Empty once credited.",
-            "items": {
-              "$ref": "#/components/schemas/DepositTransfer"
-            },
-            "title": "Transfers",
-            "type": "array"
           }
         },
         "required": [
@@ -411,7 +411,7 @@
         "title": "DepositFinalityProgress",
         "type": "object"
       },
-      "DepositTransfer": {
+      "DepositIncomingTx": {
         "description": "A transfer to the deposit address that a sweep moves.",
         "properties": {
           "amount": {
@@ -437,7 +437,7 @@
           "amount",
           "block"
         ],
-        "title": "DepositTransfer",
+        "title": "DepositIncomingTx",
         "type": "object"
       },
       "ExpiredLocksResponse": {

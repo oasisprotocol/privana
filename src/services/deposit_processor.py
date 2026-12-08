@@ -89,7 +89,7 @@ class DepositProcessor:
             "deposit_id": record.deposit_id_hex,
             "amount": None if record.amount is None else str(record.amount),
             "token_id": record.token_id_hex,
-            "transfers": [{**t, "amount": str(t["amount"])} for t in record.transfers],
+            "incoming_txes": [{**t, "amount": str(t["amount"])} for t in record.transfers],
         }
         if detail is not None:
             resp["detail"] = detail
