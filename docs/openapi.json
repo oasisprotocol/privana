@@ -3066,7 +3066,7 @@
     },
     "/v1/accounting/deposits/status/{deposit_id}": {
       "get": {
-        "description": "Poll deposit status by deposit_id.\n\nReturns credited/pending/error based on sweep state.\nFalls through to on-chain check when no in-memory record exists.",
+        "description": "Poll deposit status by deposit_id, or by the hash of an incoming tx in the deposit.\n\nReturns credited/pending/error based on sweep state.\nFalls through to on-chain check when no in-memory record exists.",
         "operationId": "get_deposit_status_v1_accounting_deposits_status__deposit_id__get",
         "parameters": [
           {

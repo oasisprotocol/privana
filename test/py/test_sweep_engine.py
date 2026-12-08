@@ -1304,6 +1304,14 @@ async def test_credited_transfers_are_never_claimed_again(engine, mock_accountin
         first.transfers
     )
     assert engine.get_credited_incoming_txes(first.deposit_id_hex, "0x" + "ee" * 20) is None
+    # Both deposits are found by an incoming tx hash: credited from the scan file, in flight
+    # from the record. Not for another beneficiary.
+    for claimed in (first, second.record):
+        tx_hash = claimed.transfers[0]["tx_hash"]
+        assert engine.get_deposit_id_by_tx_hash(tx_hash, first.beneficiary) == (
+            claimed.deposit_id_hex
+        )
+        assert engine.get_deposit_id_by_tx_hash(tx_hash, "0x" + "ee" * 20) is None
 
 
 @pytest.mark.asyncio

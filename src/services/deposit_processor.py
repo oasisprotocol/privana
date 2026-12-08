@@ -237,6 +237,10 @@ class DepositProcessor:
             return None
         return [{**t, "amount": str(t["amount"])} for t in incoming_txes]
 
+    def get_deposit_id_by_tx_hash(self, tx_hash: str, beneficiary: str) -> str | None:
+        """deposit_id of the beneficiary's in-flight or credited deposit with this incoming tx."""
+        return self._sweep.get_deposit_id_by_tx_hash(tx_hash, beneficiary)
+
     async def get_finality_progress(
         self, deposit_id_hex: str, beneficiary: str
     ) -> FinalityProgress | None:

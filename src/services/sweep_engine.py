@@ -486,6 +486,24 @@ class SweepEngine:
                 return entry["txes"]
         return None
 
+    def get_deposit_id_by_tx_hash(self, tx_hash: str, beneficiary: str) -> Optional[str]:
+        """deposit_id of the beneficiary's in-flight or credited deposit with this incoming tx."""
+        tx_hash = tx_hash.lower()
+        beneficiary = beneficiary.lower()
+        for record in self._records():
+            if record.beneficiary.lower() == beneficiary and any(
+                t["tx_hash"].lower() == tx_hash for t in record.transfers
+            ):
+                return record.deposit_id_hex
+        for path in self._state_dir.glob("scan_*.json"):
+            credited = json.loads(path.read_text()).get("incoming_txes", {})
+            for deposit_id_hex, entry in credited.items():
+                if entry["beneficiary"].lower() == beneficiary and any(
+                    t["tx_hash"].lower() == tx_hash for t in entry["txes"]
+                ):
+                    return deposit_id_hex
+        return None
+
     async def _get_balance(
         self, w3: AsyncWeb3, token_address: Optional[str], holder: str, block="latest"
     ) -> int:
