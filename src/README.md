@@ -21,6 +21,7 @@ src/
 ├── services/                  # Business logic
 │   ├── deposit_processor.py   #   Orchestrates sweep → credit
 │   ├── sweep_engine.py        #   Per-deposit state machine, persistence, recovery
+│   ├── gas_tank.py            #   Per-chain gas funder (batched rounds)
 │   ├── withdrawal_processor.py#   Polls Sapphire, resolves, broadcasts
 │   ├── accounting_contract.py #   Sapphire client (ROFL or direct-key path)
 │   ├── onramp_intent.py       #   Signed intent codec + ROFL-derived key ring
@@ -104,12 +105,12 @@ Key files: `services/onramp_intent.py`, `services/onramp.py`, `services/transak.
 Concurrency:
 - One `asyncio.Lock` per `(deposit_address, chain_id)`, held from gas funding until the sweep transaction is mined: concurrent claims and recovery passes for the same address queue, and the next sweep signs with the nonce after the mined one. The finality wait and the credit run without it; each deposit is credited only after its own sweep is final.
 - One driver per `deposit_id` at a time: `sweep()` for a deposit another task is already driving returns at once. A record whose sweep transaction is mined (the node's receipt decides, so a sweep reorged out takes the lock again) or `SWEPT` is finished without the lock. A driver that takes the lock re-reads the record from disk first, so a record settled meanwhile is gone and is never swept a second time.
-- One global lock around gas-tank nonce reads (prevents concurrent sweeps from reusing the same nonce on the gas tank).
+- One gas funder per chain (`services/gas_tank.py`) owns the gas tank nonce. It sends up to `funding_batch_size` transactions at consecutive nonces, waits for the last receipt, and checks the batch.
 
 Persistence: one JSON file per active sweep at `/data/sweep-engine/sweep_<deposit_id>.json` (matches `SweepRecord` dataclass; at most one unfinished sweep exists per asset and address, which `claim_balance` finds by scanning the records), and one `scan_<token_id>_<address>.json` per asset and address with the last block a credited sweep covered and, per credited deposit_id, its incoming txes and Sapphire credit tx hash, which `GET /deposits/status` returns once the record is gone.
 
 Recovery: the recovery loop (`SWEEP_RECOVERY_INTERVAL = 60s`, first pass at startup) calls `sweep()` for every unfinished record (one another task is already driving returns at once), so recovery follows the state on disk:
-- `SCHEDULED` / `GAS_FUNDED` → fund a round if the sweep fee exceeds the funded amount (the sum of the deposit's mined funding rounds, capped per deposit at `GAS_FUNDING_AMOUNT_WEI`), then sign and prepare a fresh sweep. A native sweep leaves the funded amount behind. A fee above the cap, or one that rose above the funded amount during the round, ends the pass without saving an error, and the next pass retries.
+- `SCHEDULED` / `GAS_FUNDED` → fund a round if the sweep fee exceeds the funded amount (the sum of the deposit's mined funding rounds, capped per deposit at `GAS_FUNDING_AMOUNT_WEI`), then sign and prepare a fresh sweep. A native sweep leaves the funded amount behind. A fee above the cap, one that rose above the funded amount during the round, or a funding still in flight after 300 s ends the pass without saving an error, and the next pass retries.
 - `SWEEP_PREPARED` → the node knows the sweep tx: wait without the lock until it is `finality_depth` blocks deep. The node does not know it (under the lock): if another tx used its nonce and is final, the tx can never be mined and the record is deleted (the funds stay at the address and the next claim sweeps the same transfers); otherwise the recorded signed tx is broadcast again (same hash, amount and nonce; a node that already has it just says so) and mined within 120 s or left for the next pass. If the address nonce is not the tx's own (a gap below it, or the nonce taken but not final yet), the pass ends right after the broadcast instead of holding the lock through that wait. A sweep is never re-signed, so an attempt the node merely lost cannot end up uncredited. A final reverted sweep is logged and its record deleted; the next claim sweeps the same transfers.
 - `SWEPT` → retry `creditDeposit` (idempotent via `DepositAlreadyProcessed` revert).
 
@@ -203,7 +204,8 @@ Per-chain settings live in **`src/config/chain_config.py`** as a `ChainConfig` d
 ChainConfig(
     chain_id=84532,
     block_time_seconds=0.2,                       # expected time between blocks
-    finality_depth=15,                            # block confirmations required
+    funding_batch_size=16,                        # gas fundings one round sends back to back
+    finality_depth=250,                           # block confirmations required
     gas_funding_amount_wei=200_000_000_000_000,   # cap on a deposit's total gas funding
     min_sweep_gas_price_wei=100_000_000,          # gas-price floor (bad-RPC backstop)
     l2_type=L2Type.OP_STACK,                      # for L1-data-fee estimation
@@ -288,7 +290,8 @@ Notable test files:
 | File | Covers |
 |------|--------|
 | `test_deposit_processor.py` | Orchestration, idempotency, background-task lifecycle |
-| `test_sweep_engine.py` | State machine, persistence, gas-tank concurrency |
+| `test_sweep_engine.py` | State machine, persistence |
+| `test_gas_tank.py` | Gas funding rounds, dropped and taken nonces, failed sends |
 | `test_sweep_recovery.py` | Restart recovery for each `SweepState` |
 | `test_withdrawals.py` | Withdrawal poll/resolve/broadcast happy paths and catch-up |
 | `test_rofl_signer_bootstrap.py` | Idempotent on-chain signer publication |

@@ -12,7 +12,8 @@ State machine per deposit (one record per token and deposit address, with a rand
     SWEPT is only set after the sweep tx is final (receipt status=1, finality_depth deep).
     On ROFL restart / periodic recovery every record is driven again from its saved state:
       - SCHEDULED / GAS_FUNDED → fund a round if the sweep gas cost exceeds the funded amount, then
-        sign a fresh sweep. A cost above the funding cap ends the pass without an error.
+        sign a fresh sweep. A cost above the funding cap or a funding still in flight ends the
+        pass without an error.
       - SWEEP_PREPARED, mined → wait until final without the lock, then credit.
       - SWEEP_PREPARED the node does not know → under the lock: if another tx used its
         nonce and is final, the record is deleted; otherwise the same signed tx is
@@ -46,6 +47,7 @@ from src.clients.rofl import TransactionRevertedError
 from src.clients.web3_provider import redact_urls
 from src.config import load_settings
 from src.config.chain_config import (
+    CHAIN_CONFIGS,
     GAS_FUNDING_AMOUNT_WEI,
     GAS_FUNDING_HEADROOM,
     MIN_SWEEP_GAS_PRICE_WEI,
@@ -55,6 +57,7 @@ from src.config.chain_config import (
     get_finality_depth,
     has_internal_transfers,
 )
+from src.services import gas_tank
 from src.services.cache import AsyncTTLCache
 from src.services.l2_fee_estimator import estimate_l1_data_fee
 from src.services.rpc_identity import require_verified_web3
@@ -289,8 +292,8 @@ class SweepEngine:
         )
         # Per-address lock: prevents concurrent sweeps for the same deposit address
         self._address_locks: Dict[str, asyncio.Lock] = {}
-        # Global lock: serializes gas tank nonce reads across all concurrent sweeps
-        self._gas_tank_lock = asyncio.Lock()
+        # Per-chain gas funder: owns the gas tank nonce on its chain
+        self._gas_funders: Dict[int, gas_tank.GasFunder] = {}
         # Per-deposit lock: one task at a time drives a deposit_id
         self._deposit_id_locks: Dict[str, asyncio.Lock] = {}
         # Recovery loop state
@@ -311,6 +314,19 @@ class SweepEngine:
             self._deposit_id_locks[key] = asyncio.Lock()
         return self._deposit_id_locks[key]
 
+    def _get_gas_funder(self, chain_id: int) -> gas_tank.GasFunder:
+        """Get or create the chain's gas funder."""
+        if chain_id not in self._gas_funders:
+            self._gas_funders[chain_id] = gas_tank.GasFunder(
+                chain_id,
+                CHAIN_CONFIGS[chain_id].funding_batch_size,
+                web3=lambda: self._get_web3(chain_id),
+                tank_address=self._get_gas_tank_address,
+                gas_price=lambda w3: self._get_safe_gas_price(w3, chain_id),
+                sign=self._accounting.generate_gas_funding_tx,
+            )
+        return self._gas_funders[chain_id]
+
     def _get_web3(self, chain_id: int) -> AsyncWeb3:
         """Get the chain's startup-verified client (see `rpc_identity`).
 
@@ -322,7 +338,7 @@ class SweepEngine:
     def _recheck_served(self, chain_id: int) -> None:
         """Raise if re-verification dropped ``chain_id`` while a sweep held its client.
 
-        A sweep keeps one client across the gas-tank lock and receipt waits. Checked
+        A sweep keeps one client across the funding and receipt waits. Checked
         before each broadcast and before a receipt promotes the record to SWEPT: a
         receipt from a dropped endpoint would otherwise credit the deposit and delete
         the record. Raising leaves the record for the next recovery pass.
@@ -336,7 +352,7 @@ class SweepEngine:
         Legacy txs have no fee-bump path, so 1.25x buys one max-full block of
         base-fee drift before inclusion. The floor covers a partial signal;
         with none at all we raise rather than broadcast a price that may never
-        mine and wedge the shared gas-tank lock.
+        mine and hold up the chain's gas fundings behind it.
         """
         latest_block = await w3.eth.get_block("latest")
         base_fee = latest_block.get("baseFeePerGas") or 0  # explicit null on some RPCs
@@ -417,16 +433,15 @@ class SweepEngine:
     def persist_error(self, deposit_id_hex: str, error: str) -> None:
         """Mark a sweep record as failed (public API for DepositProcessor).
 
-        Skip if the sweep tx was already signed: the record is still recoverable
-        (the next sweep() pass confirms and credits it), so it must not be
-        flagged as terminally errored.
+        Keep recoverable records with a signed sweep or a pending gas funding.
         """
         record = self.get_record_by_deposit_id(deposit_id_hex)
         if record is None:
             return
-        if record.sweep_tx_hash:
+        gas_funder = self._gas_funders.get(record.chain_id)
+        if record.sweep_tx_hash or (gas_funder is not None and gas_funder.pending(deposit_id_hex)):
             logger.warning(
-                "Skipping error persist after sweep tx broadcast: deposit_id=%s sweep_tx=%s error=%s",
+                "Keeping recoverable sweep record: deposit_id=%s sweep_tx=%s error=%s",
                 deposit_id_hex,
                 record.sweep_tx_hash,
                 error,
@@ -724,7 +739,7 @@ class SweepEngine:
                         if signed_now:
                             await self._fund_gas_and_sign_sweep(record)
                             if record.state is not SweepState.SWEEP_PREPARED:
-                                return  # waiting for the gas cost to fit the funded amount
+                                return  # waiting for funding or a lower gas cost
                         if (
                             record.state is SweepState.SWEEP_PREPARED
                             and not await self._broadcast_sweep(record, resend=not signed_now)
@@ -810,8 +825,9 @@ class SweepEngine:
         save it as SWEEP_PREPARED.
 
         Returns with the record unsigned, and nothing saved as an error, when the gas cost is
-        above the funding cap or still above the funded amount after a round: a saved error
-        would let the next claim reset the deposit id and fund again. Recovery retries it.
+        above the funding cap, its funding is still in flight, or the cost is still above the
+        funded amount after a round: a saved error would let the next claim reset the deposit
+        id and fund again. Recovery retries it.
         """
         deposit_address = record.deposit_address
         chain_id = record.chain_id
@@ -824,8 +840,16 @@ class SweepEngine:
         gas_price = await self._get_safe_gas_price(w3, chain_id)
         sweep_gas_cost = gas_limit * gas_price + l1_data_fee
 
-        if sweep_gas_cost > record.gas_funded_sum_wei:
-            if sweep_gas_cost > gas_cap:
+        gas_funder = self._get_gas_funder(chain_id)
+        # A funding from an earlier pass is counted first, whatever the cost is now: it may
+        # land at the address.
+        pending = gas_funder.pending(record.deposit_id_hex)
+        if not pending:
+            gas_funder.forget(
+                record.deposit_id_hex
+            )  # a failed funding its sweep stopped waiting for
+        if pending or sweep_gas_cost > record.gas_funded_sum_wei:
+            if not pending and sweep_gas_cost > gas_cap:
                 logger.warning(
                     "Sweep gas cost %d wei exceeds the funding cap %d wei on chain %d for %s; "
                     "waiting for it to drop",
@@ -835,43 +859,32 @@ class SweepEngine:
                     record.deposit_id_hex,
                 )
                 return
+            if record.error:
+                # A claim must not replace this record once its funding can land.
+                record.error = None
+                self._save_record(record)
             # The operator pays the gas. Over-fund the expected cost: the sweep re-prices
             # after the round is mined, so exact funding could fall short. Headroom ≥ 1
             # and cost ≤ cap make the round positive, and the total stays within the cap.
             gas_amount = min(gas_limit * gas_price * GAS_FUNDING_HEADROOM + l1_data_fee, gas_cap)
             gas_amount_fund = gas_amount - record.gas_funded_sum_wei
-            # Hold the gas tank lock through receipt confirmation.
-            # Releasing after broadcast would let a concurrent sweep read
-            # the same nonce before this tx is mined — get_transaction_count
-            # defaults to "latest" (confirmed), and even "pending" has an
-            # RPC-to-submit race window. Serializing until the receipt
-            # arrives is correct at the cost of gas-funding throughput.
-            async with self._gas_tank_lock:
-                gas_tank_nonce = await w3.eth.get_transaction_count(
-                    await self._get_gas_tank_address(), "pending"
+            funding = await gas_funder.fund(record.deposit_id_hex, deposit_address, gas_amount_fund)
+            if funding is None:
+                logger.info(
+                    "Gas funding for %s on chain %d still in flight, the next pass waits again",
+                    record.deposit_id_hex,
+                    chain_id,
                 )
+                return
+            if funding.status is not gas_tank.FundingStatus.COMPLETED:
+                gas_funder.forget(record.deposit_id_hex)
+                raise ValueError(f"Gas funding failed: {funding.error}")
 
-                gas_tx = await self._accounting.generate_gas_funding_tx(
-                    to_deposit_address=deposit_address,
-                    chain_id=chain_id,
-                    gas_amount=gas_amount_fund,
-                    gas_tank_nonce=gas_tank_nonce,
-                    gas_price=gas_price,
-                )
-
-                self._recheck_served(chain_id)
-                gas_tx_hash = await w3.eth.send_raw_transaction(gas_tx)
-                gas_tx_hash_hex = _to_hex(gas_tx_hash)
-
-                logger.info("Gas funding broadcast: chain=%d tx=%s", chain_id, gas_tx_hash_hex)
-                gas_receipt = await self._wait_for_receipt(w3, gas_tx_hash)
-                if gas_receipt["status"] != 1:
-                    raise ValueError(f"Gas funding tx reverted: {gas_tx_hash_hex}")
-
-                record.gas_funded_sum_wei += gas_amount_fund
-                record.gas_funding_tx_hash = gas_tx_hash_hex
-                record.state = SweepState.GAS_FUNDED
-                self._save_record(record)
+            record.gas_funded_sum_wei += funding.gas_amount
+            record.gas_funding_tx_hash = funding.tx_hash
+            record.state = SweepState.GAS_FUNDED
+            self._save_record(record)
+            gas_funder.forget(record.deposit_id_hex)
 
             # The receipt wait can take minutes: sign at the gas price and L1 fee of now.
             gas_price = await self._get_safe_gas_price(w3, chain_id)
