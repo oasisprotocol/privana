@@ -427,7 +427,7 @@ def _status_route_mocks(monkeypatch) -> tuple[MagicMock, MagicMock]:
     monkeypatch.setattr(routes, "_service", mock_service)
 
     mock_processor = MagicMock(spec=DepositProcessor)
-    mock_processor.get_deposit_status = MagicMock(
+    mock_processor.get_status = AsyncMock(
         return_value={"status": "credited", "deposit_id": DEPOSIT_ID_HEX}
     )
     monkeypatch.setattr(routes, "get_deposit_processor", lambda: mock_processor)
@@ -445,7 +445,7 @@ def test_deposit_status_route_authenticates_siwe_token_without_a_chain_read(monk
 
     assert response.status_code == 200
     mock_service.resolve_address_from_token.assert_not_called()
-    mock_processor.get_deposit_status.assert_called_once_with(DEPOSIT_ID_HEX, CHECKSUM_BENEFICIARY)
+    mock_processor.get_status.assert_awaited_once_with(DEPOSIT_ID_HEX, CHECKSUM_BENEFICIARY)
 
 
 def test_deposit_status_route_rejects_expired_or_empty_siwe_token(monkeypatch) -> None:
@@ -458,29 +458,46 @@ def test_deposit_status_route_rejects_expired_or_empty_siwe_token(monkeypatch) -
         )
         assert response.status_code == 401
         assert response.json()["detail"] == "Invalid or expired SIWE token"
-    mock_processor.get_deposit_status.assert_not_called()
+    mock_processor.get_status.assert_not_called()
 
 
-def test_deposit_status_credited_on_chain(monkeypatch) -> None:
-    """When deposit is processed on-chain and no local record, return credited."""
-    mock_service = MagicMock()
-    mock_service.is_deposit_processed = AsyncMock(return_value=True)
-    monkeypatch.setattr(routes, "_service", mock_service)
+def _status_processor(monkeypatch, tmp_path, is_deposit_processed) -> SweepEngine:
+    """A real processor with no sweep records, whose chain credits per is_deposit_processed."""
+    accounting = MagicMock()
+    accounting.is_deposit_processed = AsyncMock(side_effect=is_deposit_processed)
+    engine = SweepEngine(accounting_service=accounting, chain_rpc_urls={}, state_dir=str(tmp_path))
+    processor = DepositProcessor(sweep_engine=engine, accounting_service=accounting)
+    monkeypatch.setattr(routes, "get_deposit_processor", lambda: processor)
+    return engine
 
-    mock_processor = MagicMock(spec=DepositProcessor)
-    mock_processor.get_deposit_status = MagicMock(return_value=None)
+
+def test_deposit_status_credited_on_chain(monkeypatch, tmp_path) -> None:
+    """With no local record and the deposit credited on-chain, return credited with the incoming
+    txes and credit tx this ROFL kept."""
+    engine = _status_processor(
+        monkeypatch, tmp_path, lambda deposit_id: deposit_id == bytes.fromhex(DEPOSIT_ID_HEX[2:])
+    )
     incoming_tx = {
         "tx_hash": "0x" + "ab" * 32,
         "from_address": "0x" + "cd" * 20,
-        "amount": "50000000",
+        "amount": 50000000,
         "block": 7,
     }
     credit_tx_hash = "0x" + "ce" * 32
-    mock_processor.get_credited_details.return_value = {
-        "incoming_txes": [incoming_tx],
-        "credit_tx_hash": credit_tx_hash,
-    }
-    monkeypatch.setattr(routes, "get_deposit_processor", lambda: mock_processor)
+    credited = SweepRecord(
+        deposit_address="0x" + "aa" * 20,
+        chain_id=84532,
+        state=SweepState.SWEEP_PREPARED,
+        beneficiary=BENEFICIARY,
+        chain_type="evm",
+        version=0,
+        token_id_hex=TOKEN_ID_HEX,
+        deposit_id_hex=DEPOSIT_ID_HEX,
+        incoming_txes=[incoming_tx],
+    )
+    engine._save_scanned_block(
+        TOKEN_ID_HEX, credited.deposit_address, 7, credited=credited, credit_tx_hash=credit_tx_hash
+    )
 
     client = _make_authed_client(monkeypatch)
     response = client.get(f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}")
@@ -489,14 +506,17 @@ def test_deposit_status_credited_on_chain(monkeypatch) -> None:
     body = response.json()
     assert body["status"] == "credited"
     assert body["deposit_id"] == DEPOSIT_ID_HEX
-    assert body["incoming_txes"] == [incoming_tx]
+    assert body["incoming_txes"] == [{**incoming_tx, "amount": "50000000"}]
     assert body["credit_tx_hash"] == credit_tx_hash
+
+    response = client.get(f"/v1/accounting/deposits/status/{incoming_tx['tx_hash']}")
+    assert response.json()["deposit_id"] == DEPOSIT_ID_HEX
 
 
 def test_deposit_status_pending_in_memory(monkeypatch) -> None:
     """When a sweep record exists in memory, return pending."""
     mock_processor = MagicMock(spec=DepositProcessor)
-    mock_processor.get_deposit_status = MagicMock(
+    mock_processor.get_status = AsyncMock(
         return_value={
             "status": "pending",
             "deposit_id": DEPOSIT_ID_HEX,
@@ -504,7 +524,6 @@ def test_deposit_status_pending_in_memory(monkeypatch) -> None:
             "token_address": "0x" + "cc" * 20,
         }
     )
-    mock_processor.get_finality_progress = AsyncMock(return_value=None)
     monkeypatch.setattr(routes, "get_deposit_processor", lambda: mock_processor)
 
     client = _make_authed_client(monkeypatch)
@@ -559,45 +578,14 @@ def test_deposit_status_reports_confirmations_while_the_sweep_awaits_finality(
     ]
 
 
-def test_deposit_status_not_found(monkeypatch) -> None:
+def test_deposit_status_not_found(monkeypatch, tmp_path) -> None:
     """When no local record and not on-chain, return 404."""
-    mock_service = MagicMock()
-    mock_service.is_deposit_processed = AsyncMock(return_value=False)
-    monkeypatch.setattr(routes, "_service", mock_service)
-
-    mock_processor = MagicMock(spec=DepositProcessor)
-    mock_processor.get_deposit_status = MagicMock(return_value=None)
-    mock_processor.get_deposit_id_by_tx_hash = MagicMock(return_value=None)
-    monkeypatch.setattr(routes, "get_deposit_processor", lambda: mock_processor)
+    _status_processor(monkeypatch, tmp_path, lambda deposit_id: False)
 
     client = _make_authed_client(monkeypatch)
     response = client.get(f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}")
 
     assert response.status_code == 404
-
-
-def test_deposit_status_by_incoming_tx_hash(monkeypatch) -> None:
-    """A key that is no deposit_id is looked up as an incoming tx hash: a client that lost the
-    deposit_id (e.g. restarted mid-swap) still gets the status of its deposit."""
-    tx_hash = "0x" + "ab" * 32
-    mock_service = MagicMock()
-    mock_service.is_deposit_processed = AsyncMock(
-        side_effect=lambda deposit_id: deposit_id == bytes.fromhex(DEPOSIT_ID_HEX[2:])
-    )
-    monkeypatch.setattr(routes, "_service", mock_service)
-
-    mock_processor = MagicMock(spec=DepositProcessor)
-    mock_processor.get_deposit_status = MagicMock(return_value=None)
-    mock_processor.get_deposit_id_by_tx_hash = MagicMock(return_value=DEPOSIT_ID_HEX)
-    mock_processor.get_credited_details.return_value = {}
-    monkeypatch.setattr(routes, "get_deposit_processor", lambda: mock_processor)
-
-    client = _make_authed_client(monkeypatch)
-    response = client.get(f"/v1/accounting/deposits/status/{tx_hash}")
-
-    assert response.status_code == 200
-    assert response.json()["status"] == "credited"
-    assert response.json()["deposit_id"] == DEPOSIT_ID_HEX
 
 
 def _deposit_address_body(monkeypatch, chain_rpc_urls, token_infos=None) -> dict:

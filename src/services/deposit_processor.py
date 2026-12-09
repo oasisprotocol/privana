@@ -89,7 +89,7 @@ class DepositProcessor:
             "deposit_id": record.deposit_id_hex,
             "amount": None if record.amount is None else str(record.amount),
             "token_id": record.token_id_hex,
-            "incoming_txes": [{**t, "amount": str(t["amount"])} for t in record.transfers],
+            "incoming_txes": [{**t, "amount": str(t["amount"])} for t in record.incoming_txes],
         }
         if detail is not None:
             resp["detail"] = detail
@@ -228,18 +228,37 @@ class DepositProcessor:
 
         return self._deposit_response("pending", record)
 
-    def get_credited_details(self, deposit_id_hex: str, beneficiary: str) -> dict:
-        entry = self._sweep.get_credited_deposit(deposit_id_hex, beneficiary)
-        if entry is None:
-            return {}
-        return {
-            "incoming_txes": [{**t, "amount": str(t["amount"])} for t in entry["txes"]],
-            "credit_tx_hash": entry.get("credit_tx_hash"),
-        }
+    async def get_status(self, key: str, beneficiary: str) -> Dict | None:
+        """Status of a deposit by its deposit_id, or by the hash of one of its incoming txes."""
+        status = await self._status_by_deposit_id(key, beneficiary)
+        if status is not None:
+            return status
+        deposit_id_hex = self._sweep.get_deposit_id_by_tx_hash(key, beneficiary)
+        if deposit_id_hex is None:
+            return None
+        return await self._status_by_deposit_id(deposit_id_hex, beneficiary)
 
-    def get_deposit_id_by_tx_hash(self, tx_hash: str, beneficiary: str) -> str | None:
-        """deposit_id of the beneficiary's in-flight or credited deposit with this incoming tx."""
-        return self._sweep.get_deposit_id_by_tx_hash(tx_hash, beneficiary)
+    async def _status_by_deposit_id(self, deposit_id_hex: str, beneficiary: str) -> Dict | None:
+        """The local sweep record's status, else the on-chain credit."""
+        status = self.get_deposit_status(deposit_id_hex, beneficiary)
+        if status is not None:
+            if status["status"] == "pending":
+                progress = await self.get_finality_progress(deposit_id_hex, beneficiary)
+                if progress is not None:
+                    status = {**status, "finality": progress._asdict()}
+            return status
+
+        deposit_id = bytes.fromhex(deposit_id_hex.removeprefix("0x"))
+        if not await self._accounting.is_deposit_processed(deposit_id):
+            return None
+        status = {"status": "credited", "deposit_id": deposit_id_hex}
+        credited = self._sweep.get_credited_deposit(deposit_id_hex, beneficiary)
+        if credited is not None:
+            status["incoming_txes"] = [
+                {**t, "amount": str(t["amount"])} for t in credited["incoming_txes"]
+            ]
+            status["credit_tx_hash"] = credited["credit_tx_hash"]
+        return status
 
     async def get_finality_progress(
         self, deposit_id_hex: str, beneficiary: str

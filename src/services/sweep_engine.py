@@ -227,13 +227,13 @@ class SweepRecord:
     beneficiary: str
     chain_type: str
     version: int
-    amount: Optional[int] = None  # sum of ``transfers``
+    amount: Optional[int] = None  # sum of ``incoming_txes``
     token_id_hex: str = ""  # hex-encoded bytes32
     token_address: Optional[str] = None  # None for native
     deposit_id_hex: str = ""  # hex-encoded bytes32
-    # Transfers to the deposit address this sweep moves: tx_hash, from_address, amount, block.
-    transfers: list[dict] = field(default_factory=list)
-    scanned_to_block: int = 0  # last block the transfers were read up to
+    # Txes to the deposit address this sweep moves: tx_hash, from_address, amount, block.
+    incoming_txes: list[dict] = field(default_factory=list)
+    scanned_to_block: int = 0  # last block the incoming txes were read up to
     sweep_tx: Optional[str] = None  # signed raw sweep tx, rebroadcast if the node loses it
     sweep_tx_hash: Optional[str] = None  # hash of sweep_tx; used for convenience
     sweep_nonce: int = 0  # nonce of sweep_tx; used for convenience
@@ -444,8 +444,8 @@ class SweepEngine:
 
     def _load_scan(self, token_id_hex: str, deposit_address: str) -> dict:
         """Scan file of this token and address: ``scanned_to_block``, the last block a credited
-        sweep covered, and ``incoming_txes`` with the beneficiary and txes of each credited
-        deposit_id. Empty before one."""
+        sweep covered, and ``deposits`` with the beneficiary, incoming txes and Sapphire credit
+        tx hash of each credited deposit_id. Empty before one."""
         path = self._scan_path(token_id_hex, deposit_address)
         if not path.exists():
             return {}
@@ -466,11 +466,11 @@ class SweepEngine:
         scan = self._load_scan(token_id_hex, deposit_address)
         if block is not None:
             scan["scanned_to_block"] = block
-        incoming_txes = scan.setdefault("incoming_txes", {})
+        deposits = scan.setdefault("deposits", {})
         if credited is not None:
-            incoming_txes[credited.deposit_id_hex.lower()] = {
+            deposits[credited.deposit_id_hex.lower()] = {
                 "beneficiary": credited.beneficiary,
-                "txes": credited.transfers,
+                "incoming_txes": credited.incoming_txes,
                 "credit_tx_hash": credit_tx_hash,
             }
         path = self._scan_path(token_id_hex, deposit_address)
@@ -481,7 +481,7 @@ class SweepEngine:
     def get_credited_deposit(self, deposit_id_hex: str, beneficiary: str) -> dict | None:
         """Local metadata of a credited deposit of ``beneficiary``, if this ROFL credited it."""
         for path in self._state_dir.glob("scan_*.json"):
-            credited = json.loads(path.read_text()).get("incoming_txes", {})
+            credited = json.loads(path.read_text()).get("deposits", {})
             entry = credited.get(deposit_id_hex.lower())
             if entry is not None:
                 if entry["beneficiary"].lower() != beneficiary.lower():
@@ -495,14 +495,14 @@ class SweepEngine:
         beneficiary = beneficiary.lower()
         for record in self._records():
             if record.beneficiary.lower() == beneficiary and any(
-                t["tx_hash"].lower() == tx_hash for t in record.transfers
+                t["tx_hash"].lower() == tx_hash for t in record.incoming_txes
             ):
                 return record.deposit_id_hex
         for path in self._state_dir.glob("scan_*.json"):
-            credited = json.loads(path.read_text()).get("incoming_txes", {})
+            credited = json.loads(path.read_text()).get("deposits", {})
             for deposit_id_hex, entry in credited.items():
                 if entry["beneficiary"].lower() == beneficiary and any(
-                    t["tx_hash"].lower() == tx_hash for t in entry["txes"]
+                    t["tx_hash"].lower() == tx_hash for t in entry["incoming_txes"]
                 ):
                     return deposit_id_hex
         return None
@@ -515,7 +515,7 @@ class SweepEngine:
             return await w3.eth.get_balance(holder, block)
         return await self._get_erc20_balance(w3, token_address, holder, block)
 
-    async def _get_transfers(
+    async def _collect_incoming_txes(
         self,
         w3: AsyncWeb3,
         chain_id: int,
@@ -619,10 +619,10 @@ class SweepEngine:
             from_block = scanned + 1
         if to_block < from_block:
             return BalanceClaim(BalanceClaimStatus.NONE)
-        transfers = await self._get_transfers(
+        incoming_txes = await self._collect_incoming_txes(
             w3, chain_id, deposit_address, token_address, from_block, to_block
         )
-        total = sum(t["amount"] for t in transfers)
+        total = sum(t["amount"] for t in incoming_txes)
         balance = await self._get_balance(w3, token_address, deposit_address, to_block)
         withdrawn_at = None
         if total > balance:
@@ -688,7 +688,7 @@ class SweepEngine:
             token_id_hex=token_id_hex,
             token_address=token_address,
             deposit_id_hex=_to_hex(os.urandom(32)),
-            transfers=transfers,
+            incoming_txes=incoming_txes,
             scanned_to_block=to_block,
         )
         self._save_record(record)
@@ -754,10 +754,10 @@ class SweepEngine:
                     raise SweepCreditPendingError(record.deposit_id_hex, exc) from exc
 
                 logger.info(
-                    "Deposit credited after sweep: beneficiary=%s amount=%d transfers=%s",
+                    "Deposit credited after sweep: beneficiary=%s amount=%d incoming_txes=%s",
                     record.beneficiary,
                     record.amount,
-                    [t["tx_hash"] for t in record.transfers],
+                    [t["tx_hash"] for t in record.incoming_txes],
                 )
                 try:
                     credit_tx_hash = await self._accounting.get_credit_tx_hash(

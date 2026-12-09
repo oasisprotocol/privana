@@ -82,7 +82,7 @@ from src.services.accounting_contract import (
     SubmissionResult,
     get_accounting_contract_service,
 )
-from src.services.deposit_processor import DepositProcessor, get_deposit_processor
+from src.services.deposit_processor import get_deposit_processor
 from src.services.onramp import (
     MoonPayAPIError,
     OnRampError,
@@ -522,33 +522,6 @@ async def check_deposit(
         raise HTTPException(status_code=500, detail="Internal error") from exc
 
 
-async def _deposit_status(
-    processor: DepositProcessor, deposit_id_hex: str, beneficiary: str
-) -> DepositCheckResponse | None:
-    """Status of a deposit by its id: the local sweep record, else the on-chain credit."""
-    local_status = processor.get_deposit_status(deposit_id_hex, beneficiary)
-    if local_status is not None:
-        if local_status["status"] == "pending":
-            progress = await processor.get_finality_progress(deposit_id_hex, beneficiary)
-            if progress is not None:
-                local_status = {**local_status, "finality": progress._asdict()}
-        return DepositCheckResponse(**local_status)
-
-    try:
-        deposit_id_bytes = bytes.fromhex(deposit_id_hex.removeprefix("0x"))
-        is_processed = await _service.is_deposit_processed(deposit_id_bytes)
-    except Exception:
-        logger.exception("Failed to check deposit status on-chain for %s", deposit_id_hex)
-        raise HTTPException(status_code=500, detail="Failed to check deposit status")
-    if not is_processed:
-        return None
-    return DepositCheckResponse(
-        status="credited",
-        deposit_id=deposit_id_hex,
-        **processor.get_credited_details(deposit_id_hex, beneficiary),
-    )
-
-
 @router.get("/deposits/status/{deposit_id}", response_model=DepositCheckResponse)
 async def get_deposit_status(
     deposit_id: str,
@@ -560,16 +533,14 @@ async def get_deposit_status(
     Falls through to on-chain check when no in-memory record exists.
     """
     key = _normalise_hex(deposit_id)
-    processor = get_deposit_processor()
-
-    status = await _deposit_status(processor, key, beneficiary)
-    if status is None:
-        deposit_id_hex = processor.get_deposit_id_by_tx_hash(key, beneficiary)
-        if deposit_id_hex is not None:
-            status = await _deposit_status(processor, deposit_id_hex, beneficiary)
+    try:
+        status = await get_deposit_processor().get_status(key, beneficiary)
+    except Exception:
+        logger.exception("Failed to check deposit status for %s", key)
+        raise HTTPException(status_code=500, detail="Failed to check deposit status")
     if status is None:
         raise HTTPException(status_code=404, detail=f"No deposit found for key {key}")
-    return status
+    return DepositCheckResponse(**status)
 
 
 @router.post("/onramp/intent", response_model=OnRampRecord)

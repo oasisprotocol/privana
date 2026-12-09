@@ -510,7 +510,7 @@ async def test_claim_schedules_the_transfers_with_their_amount(engine):
 
     assert (claim.status, claim.amount) == (BalanceClaimStatus.STARTED, 9_000_000)
     assert claim.record.amount == 9_000_000
-    assert claim.record.transfers == [
+    assert claim.record.incoming_txes == [
         {
             "tx_hash": "0x" + "ee" * 32,
             "from_address": "0x" + "cc" * 20,
@@ -1293,22 +1293,22 @@ async def test_credited_transfers_are_never_claimed_again(engine, mock_accountin
     await chain.advance(START_HEAD + FINALITY_DEPTH)
     await task
 
-    assert [t["amount"] for t in first.transfers] == [1000 * 10**6]
+    assert [t["amount"] for t in first.incoming_txes] == [1000 * 10**6]
     assert _credits(mock_accounting) == [(_id_bytes(first), 1000 * 10**6)]
     second = await _claim(engine, "erc20")
     assert second.status is BalanceClaimStatus.STARTED
-    assert [t["amount"] for t in second.record.transfers] == [5 * 10**6]
+    assert [t["amount"] for t in second.record.incoming_txes] == [5 * 10**6]
     assert second.record.amount == 5 * 10**6
     # The record is gone, the scan file still maps the deposit to its incoming txes.
     assert engine.get_record_by_deposit_id(first.deposit_id_hex) is None
     entry = engine.get_credited_deposit(first.deposit_id_hex, first.beneficiary)
-    assert entry["txes"] == first.transfers
+    assert entry["incoming_txes"] == first.incoming_txes
     assert entry["credit_tx_hash"] == "0x" + "cb" * 32
     assert engine.get_credited_deposit(first.deposit_id_hex, "0x" + "ee" * 20) is None
     # Both deposits are found by an incoming tx hash: credited from the scan file, in flight
     # from the record. Not for another beneficiary.
     for claimed in (first, second.record):
-        tx_hash = claimed.transfers[0]["tx_hash"]
+        tx_hash = claimed.incoming_txes[0]["tx_hash"]
         assert engine.get_deposit_id_by_tx_hash(tx_hash, first.beneficiary) == (
             claimed.deposit_id_hex
         )
@@ -1342,7 +1342,7 @@ async def test_a_deposit_after_funds_left_the_address_is_claimed_alone(
     claim = await _claim(engine, "native")
 
     assert claim.status is BalanceClaimStatus.STARTED
-    assert [t["amount"] for t in claim.record.transfers] == [10**17]
+    assert [t["amount"] for t in claim.record.incoming_txes] == [10**17]
 
 
 @pytest.mark.asyncio
@@ -1361,7 +1361,7 @@ async def test_a_withdraw_after_a_credited_sweep_does_not_strand_later_deposits(
 
     assert (await _claim(engine, "erc20")).status is BalanceClaimStatus.NONE
     again = await _claim(engine, "erc20")
-    assert [t["amount"] for t in again.record.transfers] == [3 * 10**6]
+    assert [t["amount"] for t in again.record.incoming_txes] == [3 * 10**6]
 
 
 @pytest.mark.asyncio
