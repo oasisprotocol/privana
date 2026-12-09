@@ -321,6 +321,18 @@
             ],
             "title": "Amount"
           },
+          "credit_tx_hash": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Sapphire transaction that credited the deposit, when available.",
+            "title": "Credit Tx Hash"
+          },
           "deposit_id": {
             "anyOf": [
               {

@@ -167,6 +167,7 @@ async def test_resume_swept_record_credits_and_cleans_up(state_dir):
     _write_record(state_dir, record)
 
     mock_accounting = AsyncMock()
+    mock_accounting.get_credit_tx_hash.side_effect = OSError("RPC unavailable")
     mock_accounting.credit_deposit = AsyncMock()
 
     engine = SweepEngine(
@@ -234,6 +235,7 @@ async def test_resume_sweep_prepared_with_mined_sweep_tx_is_promoted_and_credite
     _write_record(state_dir, record)
 
     mock_accounting = AsyncMock()
+    mock_accounting.get_credit_tx_hash.return_value = None
     mock_accounting.credit_deposit = AsyncMock()
 
     engine = SweepEngine(
@@ -470,6 +472,7 @@ async def test_resume_swept_record_already_processed(state_dir):
     _write_record(state_dir, record)
 
     mock_accounting = AsyncMock()
+    mock_accounting.get_credit_tx_hash.return_value = None
     mock_accounting.credit_deposit = AsyncMock(
         side_effect=TransactionRevertedError(
             "Transaction reverted: DepositAlreadyProcessed",
@@ -693,6 +696,7 @@ DEPOSIT_A_ID = b"\x22" * 32  # native, the first asset at the address
 def _engine_on_a_chain(state_dir, monkeypatch):
     """A SweepEngine over a FakeChain that mines each tx when broadcast."""
     accounting = AsyncMock()
+    accounting.get_credit_tx_hash.return_value = None
     engine = SweepEngine(
         accounting_service=accounting, chain_rpc_urls={84532: "https://fake"}, state_dir=state_dir
     )

@@ -659,6 +659,9 @@ class DepositCheckResponse(BaseModel):
     amount: str | None = None
     token_id: str | None = None
     detail: str | None = None
+    credit_tx_hash: str | None = Field(
+        default=None, description="Sapphire transaction that credited the deposit, when available."
+    )
     incoming_txes: list[DepositIncomingTx] = Field(
         default_factory=list,
         description=(

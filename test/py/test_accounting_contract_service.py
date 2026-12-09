@@ -1410,3 +1410,33 @@ async def test_withdrawal_gas_limit_is_reread_once_the_cache_entry_expires(monke
 
     assert await service._get_withdrawal_gas_limit(is_native=False) == 100_000
     assert await service._get_withdrawal_gas_limit(is_native=False) == 120_000
+
+
+@pytest.mark.asyncio
+async def test_credit_tx_hash_selects_sapphire_event_by_deposit_id(monkeypatch) -> None:
+    provider = _RecordingProvider()
+    monkeypatch.setattr(accounting_module, "make_async_web3", lambda *_: AsyncWeb3(provider))
+    service = _pre_init_service({}, sapphire_rpc_url=SAPPHIRE_URL)
+    token = b"t" * 32
+    deposit_id = b"d" * 32
+    topics = [Web3.to_hex(Web3.keccak(text="Deposit(bytes32,uint256,bytes32)")), Web3.to_hex(token)]
+    logs = [
+        {
+            "address": service.contract_address,
+            "topics": topics,
+            "data": Web3.to_hex(encode(["uint256", "bytes32"], [7, key])),
+            "transactionHash": tx_hash,
+            "blockHash": "0x" + "aa" * 32,
+            "blockNumber": "0x10",
+            "transactionIndex": hex(i),
+            "logIndex": hex(i),
+        }
+        for i, (key, tx_hash) in enumerate(
+            [(b"x" * 32, "0x" + "bb" * 32), (deposit_id, "0x" + "cc" * 32)]
+        )
+    ]
+    monkeypatch.setitem(provider._RESULTS, "eth_getLogs", logs)
+    assert await service.get_credit_tx_hash(token, deposit_id) == "0x" + "cc" * 32
+    query = next(params[0] for method, params in provider.requests if method == "eth_getLogs")
+    assert query["topics"] == topics
+    assert service.contract_address in query["address"]

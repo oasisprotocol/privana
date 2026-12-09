@@ -132,6 +132,8 @@ class DepositAccountingProtocol(Protocol):
         deposit_id: bytes,
     ) -> Any: ...
 
+    async def get_credit_tx_hash(self, token_id: bytes, deposit_id: bytes) -> str | None: ...
+
     async def get_deposit_address(
         self,
         chain_type: str,
@@ -456,34 +458,35 @@ class SweepEngine:
         self,
         token_id_hex: str,
         deposit_address: str,
-        block: int,
+        block: int | None,
         credited: Optional[SweepRecord] = None,
+        credit_tx_hash: str | None = None,
     ) -> None:
         """Move the cursor to ``block`` and keep the incoming txes of the ``credited`` sweep."""
         scan = self._load_scan(token_id_hex, deposit_address)
-        scan["scanned_to_block"] = block
+        if block is not None:
+            scan["scanned_to_block"] = block
         incoming_txes = scan.setdefault("incoming_txes", {})
         if credited is not None:
             incoming_txes[credited.deposit_id_hex.lower()] = {
                 "beneficiary": credited.beneficiary,
                 "txes": credited.transfers,
+                "credit_tx_hash": credit_tx_hash,
             }
         path = self._scan_path(token_id_hex, deposit_address)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(scan))
         os.replace(str(tmp), str(path))
 
-    def get_credited_incoming_txes(
-        self, deposit_id_hex: str, beneficiary: str
-    ) -> Optional[list[dict]]:
-        """Incoming txes of a credited deposit of ``beneficiary``, if this ROFL credited it."""
+    def get_credited_deposit(self, deposit_id_hex: str, beneficiary: str) -> dict | None:
+        """Local metadata of a credited deposit of ``beneficiary``, if this ROFL credited it."""
         for path in self._state_dir.glob("scan_*.json"):
             credited = json.loads(path.read_text()).get("incoming_txes", {})
             entry = credited.get(deposit_id_hex.lower())
             if entry is not None:
                 if entry["beneficiary"].lower() != beneficiary.lower():
                     return None
-                return entry["txes"]
+                return entry
         return None
 
     def get_deposit_id_by_tx_hash(self, tx_hash: str, beneficiary: str) -> Optional[str]:
@@ -756,13 +759,22 @@ class SweepEngine:
                     record.amount,
                     [t["tx_hash"] for t in record.transfers],
                 )
-                if record.scanned_to_block:  # 0 on a record claimed before transfers were saved
-                    self._save_scanned_block(
-                        record.token_id_hex,
-                        record.deposit_address,
-                        record.scanned_to_block,
-                        credited=record,
+                try:
+                    credit_tx_hash = await self._accounting.get_credit_tx_hash(
+                        bytes.fromhex(record.token_id_hex.removeprefix("0x")), deposit_id
                     )
+                except Exception:
+                    logger.warning(
+                        "Sapphire credit tx lookup failed for %s", deposit_id_hex, exc_info=True
+                    )
+                    credit_tx_hash = None
+                self._save_scanned_block(
+                    record.token_id_hex,
+                    record.deposit_address,
+                    record.scanned_to_block or None,
+                    credited=record,
+                    credit_tx_hash=credit_tx_hash,
+                )
 
                 # Only clean up on full success — partial failures (sweep ok, credit failed)
                 # leave the record for recovery

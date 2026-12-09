@@ -545,7 +545,7 @@ async def _deposit_status(
     return DepositCheckResponse(
         status="credited",
         deposit_id=deposit_id_hex,
-        incoming_txes=processor.get_credited_incoming_txes(deposit_id_hex, beneficiary) or [],
+        **processor.get_credited_details(deposit_id_hex, beneficiary),
     )
 
 

@@ -228,14 +228,14 @@ class DepositProcessor:
 
         return self._deposit_response("pending", record)
 
-    def get_credited_incoming_txes(
-        self, deposit_id_hex: str, beneficiary: str
-    ) -> list[Dict] | None:
-        """Incoming txes of a credited deposit whose record is gone, if this ROFL kept them."""
-        incoming_txes = self._sweep.get_credited_incoming_txes(deposit_id_hex, beneficiary)
-        if incoming_txes is None:
-            return None
-        return [{**t, "amount": str(t["amount"])} for t in incoming_txes]
+    def get_credited_details(self, deposit_id_hex: str, beneficiary: str) -> dict:
+        entry = self._sweep.get_credited_deposit(deposit_id_hex, beneficiary)
+        if entry is None:
+            return {}
+        return {
+            "incoming_txes": [{**t, "amount": str(t["amount"])} for t in entry["txes"]],
+            "credit_tx_hash": entry.get("credit_tx_hash"),
+        }
 
     def get_deposit_id_by_tx_hash(self, tx_hash: str, beneficiary: str) -> str | None:
         """deposit_id of the beneficiary's in-flight or credited deposit with this incoming tx."""

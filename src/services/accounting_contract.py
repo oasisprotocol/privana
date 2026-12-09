@@ -861,6 +861,25 @@ class AccountingContractService:
         contract = self._get_reader_contract()
         return await contract.functions.processedDeposits(deposit_id).call()
 
+    async def get_credit_tx_hash(self, token_id: bytes, deposit_id: bytes) -> str | None:
+        """Find the Sapphire Deposit event just emitted by creditDeposit.
+
+        appd returns the call result without the transaction hash. The RPC index can
+        lag appd, so allow a couple of blocks for the event to become visible.
+        """
+        contract = self._get_reader_contract()
+        for attempt in range(3):
+            head = await contract.w3.eth.block_number
+            events = await contract.events.Deposit().get_logs(
+                from_block=max(0, head - 99), to_block=head, argument_filters={"tokenId": token_id}
+            )
+            for event in events:
+                if event["args"]["depositId"] == deposit_id:
+                    return Web3.to_hex(event["transactionHash"])
+            if attempt < 2:
+                await asyncio.sleep(6)
+        return None
+
     async def is_token_registered(self, token_id: bytes) -> bool:
         """Check if a token is registered on-chain.
 

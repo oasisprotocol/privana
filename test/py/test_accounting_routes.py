@@ -475,7 +475,11 @@ def test_deposit_status_credited_on_chain(monkeypatch) -> None:
         "amount": "50000000",
         "block": 7,
     }
-    mock_processor.get_credited_incoming_txes = MagicMock(return_value=[incoming_tx])
+    credit_tx_hash = "0x" + "ce" * 32
+    mock_processor.get_credited_details.return_value = {
+        "incoming_txes": [incoming_tx],
+        "credit_tx_hash": credit_tx_hash,
+    }
     monkeypatch.setattr(routes, "get_deposit_processor", lambda: mock_processor)
 
     client = _make_authed_client(monkeypatch)
@@ -486,6 +490,7 @@ def test_deposit_status_credited_on_chain(monkeypatch) -> None:
     assert body["status"] == "credited"
     assert body["deposit_id"] == DEPOSIT_ID_HEX
     assert body["incoming_txes"] == [incoming_tx]
+    assert body["credit_tx_hash"] == credit_tx_hash
 
 
 def test_deposit_status_pending_in_memory(monkeypatch) -> None:
@@ -584,7 +589,7 @@ def test_deposit_status_by_incoming_tx_hash(monkeypatch) -> None:
     mock_processor = MagicMock(spec=DepositProcessor)
     mock_processor.get_deposit_status = MagicMock(return_value=None)
     mock_processor.get_deposit_id_by_tx_hash = MagicMock(return_value=DEPOSIT_ID_HEX)
-    mock_processor.get_credited_incoming_txes = MagicMock(return_value=None)
+    mock_processor.get_credited_details.return_value = {}
     monkeypatch.setattr(routes, "get_deposit_processor", lambda: mock_processor)
 
     client = _make_authed_client(monkeypatch)
