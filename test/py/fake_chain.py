@@ -183,7 +183,7 @@ class FakeChain:
         ]
         if query.get("order") == "desc":
             found.reverse()
-        return {"result": {"transfers": found[: int(query.get("maxCount", "0x3e8"), 16)]}}
+        return {"result": {"transfers": found[: query.get("maxCount", 1000)]}}
 
     async def _get_balance(self, _address, _block="latest") -> int:
         balance = self.native

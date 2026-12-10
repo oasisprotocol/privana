@@ -567,7 +567,7 @@ class SweepEngine:
         params = _transfer_query(chain_id, token_address, from_block, to_block)
         params["fromAddress"] = deposit_address
         params["order"] = "desc"
-        params["maxCount"] = hex(1)
+        params["maxCount"] = 1
         response = await w3.provider.make_request(
             RPCEndpoint("alchemy_getAssetTransfers"), [params]
         )
@@ -643,8 +643,9 @@ class SweepEngine:
             return BalanceClaim(BalanceClaimStatus.NONE)
 
         if total > balance:
-            # Funds left the address without a sweep, e.g. an emergency withdraw. Transfers
-            # up to that withdraw left with it; the ones after it are claimed next time.
+            # Some funds left the address via emergency withdraw. Transfers up to that withdraw
+            # are not creditable anymore, user should use emergency withdraw to obtain all
+            # funds; transfers arrived after the emergency withdraw are claimed next time.
             logger.warning(
                 "Transfers of token %s to %s in blocks %d-%d add up to %d, above the balance %d; "
                 "last transfer out at block %s",
