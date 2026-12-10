@@ -527,35 +527,20 @@ async def get_deposit_status(
     deposit_id: str,
     beneficiary: str = Depends(_require_caller),
 ) -> DepositCheckResponse:
-    """Poll deposit status by deposit_id.
+    """Poll deposit status by deposit_id, or by the hash of an incoming tx in the deposit.
 
     Returns credited/pending/error based on sweep state.
     Falls through to on-chain check when no in-memory record exists.
     """
-    deposit_id_hex = _normalise_hex(deposit_id)
-
-    processor = get_deposit_processor()
-
-    # Fast path: check in-memory sweep record
-    local_status = processor.get_deposit_status(deposit_id_hex, beneficiary)
-    if local_status is not None:
-        if local_status["status"] == "pending":
-            progress = await processor.get_finality_progress(deposit_id_hex, beneficiary)
-            if progress is not None:
-                local_status = {**local_status, "finality": progress._asdict()}
-        return DepositCheckResponse(**local_status)
-
-    # No in-flight record — check on-chain
+    key = _normalise_hex(deposit_id)
     try:
-        deposit_id_bytes = bytes.fromhex(deposit_id_hex.removeprefix("0x"))
-        is_processed = await _service.is_deposit_processed(deposit_id_bytes)
-        if is_processed:
-            return DepositCheckResponse(status="credited", deposit_id=deposit_id_hex)
+        status = await get_deposit_processor().get_status(key, beneficiary)
     except Exception:
-        logger.exception("Failed to check deposit status on-chain for %s", deposit_id_hex)
+        logger.exception("Failed to check deposit status for %s", key)
         raise HTTPException(status_code=500, detail="Failed to check deposit status")
-
-    raise HTTPException(status_code=404, detail=f"No deposit found for key {deposit_id_hex}")
+    if status is None:
+        raise HTTPException(status_code=404, detail=f"No deposit found for key {key}")
+    return DepositCheckResponse(**status)
 
 
 @router.post("/onramp/intent", response_model=OnRampRecord)

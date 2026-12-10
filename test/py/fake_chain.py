@@ -14,6 +14,7 @@ GAS_TANK_ADDRESS = "0x" + "ff" * 20
 START_HEAD = 1000
 FIRST_NONCE = 5
 SWEEP_FEE = 10**13
+DEPOSITOR = "0x" + "cc" * 20
 
 # Tests that replace asyncio.sleep still need to yield to the event loop.
 REAL_SLEEP = asyncio.sleep
@@ -58,6 +59,11 @@ class FakeChain:
         self.now = 0.0
         self.native = 10**18
         self.token = 1000 * 10**6
+        # Deposits to the address, as alchemy_getAssetTransfers lists them; the starting
+        # balances are deposits at block 1.
+        self.transfers = []
+        self._log_transfer("external", self.native, 1)
+        self._log_transfer("erc20", self.token, 1)
         self.nonce_blocks = []  # block of each tx the deposit address sent, in nonce order
         self.receipts = {}
         self.broadcasts = []
@@ -67,15 +73,40 @@ class FakeChain:
         self.on_balance_read = None  # runs once, right after the next balance read
         self._sleepers = []
         self.w3 = SimpleNamespace(
+            provider=SimpleNamespace(make_request=self._make_request),
             eth=SimpleNamespace(
                 get_block=self._get_block,
+                get_block_number=self._get_block_number,
                 get_balance=self._get_balance,
                 get_transaction_count=self._get_transaction_count,
                 get_transaction_receipt=self._get_transaction_receipt,
                 send_raw_transaction=self._send_raw_transaction,
                 gas_price=AwaitableValue(1_000_000_000),
-            )
+            ),
         )
+
+    def _log_transfer(
+        self, category: str, amount: int, block: int, sender=DEPOSITOR, to=DEPOSIT_ADDRESS
+    ) -> None:
+        self.transfers.append(
+            {
+                "category": category,
+                "hash": "0x" + f"{len(self.transfers) + 1:064x}",
+                "from": sender,
+                "to": to,
+                "blockNum": hex(block),
+                "rawContract": {"value": hex(amount)},
+            }
+        )
+
+    def deposit(self, amount: int, *, native: bool = True, block: int | None = None) -> None:
+        """A user deposit lands at ``block`` (the head by default)."""
+        block = self.head if block is None else block
+        if native:
+            self.native += amount
+        else:
+            self.token += amount
+        self._log_transfer("external" if native else "erc20", amount, block)
 
     @property
     def nonce(self) -> int:
@@ -116,6 +147,9 @@ class FakeChain:
             self.native -= int(amount)
         elif ok:
             self.token -= int(amount)
+        if ok:
+            category = "external" if kind == "native" else "erc20"
+            self._log_transfer(category, int(amount), block, DEPOSIT_ADDRESS, GAS_TANK_ADDRESS)
         self.nonce_blocks.append(block)
         self.receipts[_key(Web3.keccak(raw))] = {"status": 1 if ok else 0, "blockNumber": block}
 
@@ -123,14 +157,35 @@ class FakeChain:
         """A tx of another sweep (one that timed out earlier) takes the next nonce."""
         self.native -= native_out + SWEEP_FEE
         self.nonce_blocks.append(block)
+        if native_out:
+            self._log_transfer("external", native_out, block, DEPOSIT_ADDRESS, GAS_TANK_ADDRESS)
 
-    async def erc20_balance(self, _w3, _token, _holder) -> int:
+    async def erc20_balance(self, _w3, _token, _holder, _block="latest") -> int:
         return self.token
 
     async def _get_block(self, _tag="latest"):
         return {"number": self.head, "baseFeePerGas": 1_000_000_000}
 
-    async def _get_balance(self, _address) -> int:
+    async def _get_block_number(self) -> int:
+        return self.head
+
+    async def _make_request(self, method, params):
+        assert method == "alchemy_getAssetTransfers"
+        (query,) = params
+        low, high = int(query["fromBlock"], 16), int(query["toBlock"], 16)
+        found = [
+            t
+            for t in self.transfers
+            if t["category"] in query["category"]
+            and low <= int(t["blockNum"], 16) <= high
+            and t["to"] == query.get("toAddress", t["to"])
+            and t["from"] == query.get("fromAddress", t["from"])
+        ]
+        if query.get("order") == "desc":
+            found.reverse()
+        return {"result": {"transfers": found[: query.get("maxCount", 1000)]}}
+
+    async def _get_balance(self, _address, _block="latest") -> int:
         balance = self.native
         if self.on_balance_read is not None:
             hook, self.on_balance_read = self.on_balance_read, None
@@ -156,6 +211,7 @@ class FakeChain:
         kind, _nonce, amount = raw.decode().split(":")
         if kind == "fund":
             self.native += int(amount)
+            self._log_transfer("external", int(amount), self.head, sender=GAS_TANK_ADDRESS)
             self.tank_nonce += 1
             self.receipts[_key(tx_hash)] = {"status": 1, "blockNumber": self.head}
         elif self.auto_mine and _key(tx_hash) not in self.receipts:

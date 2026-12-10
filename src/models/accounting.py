@@ -642,6 +642,15 @@ class DepositFinalityProgress(BaseModel):
     )
 
 
+class DepositIncomingTx(BaseModel):
+    """A transfer to the deposit address that a sweep moves."""
+
+    tx_hash: str
+    from_address: str
+    amount: str
+    block: int
+
+
 class DepositCheckResponse(BaseModel):
     """Response for deposit check status."""
 
@@ -650,6 +659,13 @@ class DepositCheckResponse(BaseModel):
     amount: str | None = None
     token_id: str | None = None
     detail: str | None = None
+    incoming_txes: list[DepositIncomingTx] = Field(
+        default_factory=list,
+        description=(
+            "Source chain transactions the sweep covered, adding up to amount. Stored inside "
+            "ROFL storage once the deposit was credited."
+        ),
+    )
     finality: DepositFinalityProgress | None = Field(
         default=None,
         description=(

@@ -354,6 +354,14 @@
             ],
             "description": "Pending deposits only, from GET /deposits/status. Null until the sweep tx is signed, or when the chain can't be read."
           },
+          "incoming_txes": {
+            "description": "Source chain transactions the sweep covered, adding up to amount. Stored inside ROFL storage once the deposit was credited.",
+            "items": {
+              "$ref": "#/components/schemas/DepositIncomingTx"
+            },
+            "title": "Incoming Txes",
+            "type": "array"
+          },
           "status": {
             "enum": [
               "credited",
@@ -401,6 +409,35 @@
           "required"
         ],
         "title": "DepositFinalityProgress",
+        "type": "object"
+      },
+      "DepositIncomingTx": {
+        "description": "A transfer to the deposit address that a sweep moves.",
+        "properties": {
+          "amount": {
+            "title": "Amount",
+            "type": "string"
+          },
+          "block": {
+            "title": "Block",
+            "type": "integer"
+          },
+          "from_address": {
+            "title": "From Address",
+            "type": "string"
+          },
+          "tx_hash": {
+            "title": "Tx Hash",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tx_hash",
+          "from_address",
+          "amount",
+          "block"
+        ],
+        "title": "DepositIncomingTx",
         "type": "object"
       },
       "ExpiredLocksResponse": {
@@ -3029,7 +3066,7 @@
     },
     "/v1/accounting/deposits/status/{deposit_id}": {
       "get": {
-        "description": "Poll deposit status by deposit_id.\n\nReturns credited/pending/error based on sweep state.\nFalls through to on-chain check when no in-memory record exists.",
+        "description": "Poll deposit status by deposit_id, or by the hash of an incoming tx in the deposit.\n\nReturns credited/pending/error based on sweep state.\nFalls through to on-chain check when no in-memory record exists.",
         "operationId": "get_deposit_status_v1_accounting_deposits_status__deposit_id__get",
         "parameters": [
           {

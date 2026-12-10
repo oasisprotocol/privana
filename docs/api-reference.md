@@ -128,26 +128,31 @@ The deposit path is **address-based**: the contract derives a per-user address (
 4. GET /deposits/status/{deposit_id}  → poll until status="credited"
 ```
 
-**Deposits are claimed by balance.** `POST /deposits/check` with the `token_id` of a
-registered token — sweeps everything of that asset at the deposit address and credits it once the sweep
-transaction has reached finality; no tx hash, no amount. Without `token_id` every configured asset is
-checked. The amount is decided by the sweep itself when it signs. Because nothing about the
+**Deposits are claimed by transfer.** `POST /deposits/check` with the `token_id` of a
+registered token — sweeps the transfers of that asset to the deposit address since the last credited
+sweep, once they are `finality_depth` blocks deep, and credits their sum once the sweep transaction has
+reached finality; no tx hash, no amount. Without `token_id` every configured asset is
+checked. Each transfer is swept once. Because nothing about the
 deposit has to be known, a client can call it when the user logs in and again periodically.
 
 The response is a list of the in-flight deposits, each with `status="pending"`, a
-`deposit_id`, the `amount` seen and the `token_id`.
+`deposit_id`, the `amount`, the `token_id` and the `incoming_txes` that add up to the amount
+(`tx_hash`, `from_address`, `amount`, `block`).
 
 - `202`: the list is not empty — a sweep was started, or the one already in flight is
   reported (repeated claims never start a second sweep).
-- `200` with `[]`: nothing in flight — no balance, less than the chain's minimum
+- `200` with `[]`: nothing in flight — no new final transfers, less than the chain's minimum
   deposit, or another sweep holds the address right now (check again shortly).
 
 A check without `token_id` reads all balances and starts one sweep per asset that
 has something to claim; an address runs its sweeps one after another. Poll
-`GET /deposits/status/{deposit_id}` for each returned id.
+`GET /deposits/status/{deposit_id}` for each returned id. A credited deposit keeps its
+`incoming_txes` in the response while the ROFL's storage has them; otherwise the list is empty.
+The `{deposit_id}` can also be the hash of an incoming tx of the deposit, in flight or credited,
+for a client that lost the deposit id.
 
 Native sweeps are paid for by the operator: gas is funded to the deposit address for each claim,
-and whatever it leaves behind stays there and is credited with the next claim.
+and whatever it leaves behind stays at the address and is never credited.
 
 Behavior notes:
 
