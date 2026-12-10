@@ -72,7 +72,6 @@ def mock_accounting():
     svc.generate_sweep_erc20 = AsyncMock(return_value=b"\x04\x05\x06")
     svc.generate_gas_funding_tx = AsyncMock(return_value=b"\x07\x08\x09")
     svc.credit_deposit = AsyncMock()
-    svc.get_credit_tx_hash.return_value = "0x" + "cb" * 32
     return svc
 
 
@@ -1303,7 +1302,6 @@ async def test_credited_transfers_are_never_claimed_again(engine, mock_accountin
     assert engine.get_record_by_deposit_id(first.deposit_id_hex) is None
     entry = engine.get_credited_deposit(first.deposit_id_hex, first.beneficiary)
     assert entry["incoming_txes"] == first.incoming_txes
-    assert entry["credit_tx_hash"] == "0x" + "cb" * 32
     assert engine.get_credited_deposit(first.deposit_id_hex, "0x" + "ee" * 20) is None
     # Both deposits are found by an incoming tx hash: credited from the scan file, in flight
     # from the record. Not for another beneficiary.

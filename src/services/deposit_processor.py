@@ -257,7 +257,6 @@ class DepositProcessor:
             status["incoming_txes"] = [
                 {**t, "amount": str(t["amount"])} for t in credited["incoming_txes"]
             ]
-            status["credit_tx_hash"] = credited["credit_tx_hash"]
         return status
 
     async def get_finality_progress(

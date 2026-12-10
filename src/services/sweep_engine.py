@@ -132,8 +132,6 @@ class DepositAccountingProtocol(Protocol):
         deposit_id: bytes,
     ) -> Any: ...
 
-    async def get_credit_tx_hash(self, token_id: bytes, deposit_id: bytes) -> str | None: ...
-
     async def get_deposit_address(
         self,
         chain_type: str,
@@ -460,7 +458,6 @@ class SweepEngine:
         deposit_address: str,
         block: int | None,
         credited: Optional[SweepRecord] = None,
-        credit_tx_hash: str | None = None,
     ) -> None:
         """Move the cursor to ``block`` and keep the incoming txes of the ``credited`` sweep."""
         scan = self._load_scan(token_id_hex, deposit_address)
@@ -471,7 +468,6 @@ class SweepEngine:
             deposits[credited.deposit_id_hex.lower()] = {
                 "beneficiary": credited.beneficiary,
                 "incoming_txes": credited.incoming_txes,
-                "credit_tx_hash": credit_tx_hash,
             }
         path = self._scan_path(token_id_hex, deposit_address)
         tmp = path.with_suffix(".tmp")
@@ -759,21 +755,11 @@ class SweepEngine:
                     record.amount,
                     [t["tx_hash"] for t in record.incoming_txes],
                 )
-                try:
-                    credit_tx_hash = await self._accounting.get_credit_tx_hash(
-                        bytes.fromhex(record.token_id_hex.removeprefix("0x")), deposit_id
-                    )
-                except Exception:
-                    logger.warning(
-                        "Sapphire credit tx lookup failed for %s", deposit_id_hex, exc_info=True
-                    )
-                    credit_tx_hash = None
                 self._save_scanned_block(
                     record.token_id_hex,
                     record.deposit_address,
                     record.scanned_to_block or None,
                     credited=record,
-                    credit_tx_hash=credit_tx_hash,
                 )
 
                 # Only clean up on full success — partial failures (sweep ok, credit failed)

@@ -483,7 +483,6 @@ def test_deposit_status_credited_on_chain(monkeypatch, tmp_path) -> None:
         "amount": 50000000,
         "block": 7,
     }
-    credit_tx_hash = "0x" + "ce" * 32
     credited = SweepRecord(
         deposit_address="0x" + "aa" * 20,
         chain_id=84532,
@@ -495,9 +494,7 @@ def test_deposit_status_credited_on_chain(monkeypatch, tmp_path) -> None:
         deposit_id_hex=DEPOSIT_ID_HEX,
         incoming_txes=[incoming_tx],
     )
-    engine._save_scanned_block(
-        TOKEN_ID_HEX, credited.deposit_address, 7, credited=credited, credit_tx_hash=credit_tx_hash
-    )
+    engine._save_scanned_block(TOKEN_ID_HEX, credited.deposit_address, 7, credited=credited)
 
     client = _make_authed_client(monkeypatch)
     response = client.get(f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}")
@@ -507,7 +504,6 @@ def test_deposit_status_credited_on_chain(monkeypatch, tmp_path) -> None:
     assert body["status"] == "credited"
     assert body["deposit_id"] == DEPOSIT_ID_HEX
     assert body["incoming_txes"] == [{**incoming_tx, "amount": "50000000"}]
-    assert body["credit_tx_hash"] == credit_tx_hash
 
     response = client.get(f"/v1/accounting/deposits/status/{incoming_tx['tx_hash']}")
     assert response.json()["deposit_id"] == DEPOSIT_ID_HEX

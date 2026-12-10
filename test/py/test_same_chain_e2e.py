@@ -201,7 +201,6 @@ def mock_accounting() -> AsyncMock:
     svc.generate_gas_funding_tx = AsyncMock(return_value=b"\x01gas")
     svc.generate_sweep_native = AsyncMock(return_value=SWEEP_TX)
     svc.generate_sweep_erc20 = AsyncMock(return_value=SWEEP_TX)
-    svc.get_credit_tx_hash.return_value = None
     svc.credit_deposit = AsyncMock()
     return svc
 
