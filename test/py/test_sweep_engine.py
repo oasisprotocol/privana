@@ -22,6 +22,7 @@ from fake_chain import (
 )
 from web3 import Web3
 
+import src.services.gas_tank as gas_tank
 import src.services.rpc_identity as rpc_identity
 from src.clients.rofl import TransactionRevertedError
 from src.config.chain_config import (
@@ -381,7 +382,7 @@ async def test_safe_gas_price_edge_signals(engine):
     assert await engine._get_safe_gas_price(w3, 8453) == floor
 
     # Base fee and RPC both zero: raise rather than broadcast a guessed price
-    # that may never mine and wedge the shared gas-tank lock.
+    # that may never mine and hold up the chain's gas fundings behind it.
     w3.eth.get_block = AsyncMock(return_value={})
     w3.eth.gas_price = AwaitableValue(0)
     with pytest.raises(ValueError, match="no gas price signal"):
@@ -1375,3 +1376,40 @@ async def test_a_claim_racing_a_credit_does_not_reclaim_its_transfers(engine, ch
         claim = await _claim(engine, "native")
 
     assert claim.status is BalanceClaimStatus.NONE
+
+
+@pytest.mark.asyncio
+async def test_a_funding_from_an_earlier_pass_is_counted_once_at_its_own_amount(
+    engine, mock_accounting, chain
+):
+    """A top-up mined after its sweep stopped waiting is counted, even after the price fell.
+
+    At today's price the record alone needs no funding.
+    """
+    record = _funded_record(engine, chain, 10**14)
+    funder = engine._get_gas_funder(84532)
+    top_up = await funder.fund(record.deposit_id_hex, DEPOSIT_ADDRESS, 5 * 10**13)
+    assert top_up is not None and top_up.status is gas_tank.FundingStatus.COMPLETED
+
+    await engine._fund_gas_and_sign_sweep(record)
+
+    mock_accounting.generate_gas_funding_tx.assert_awaited_once()  # the top-up, nothing new
+    saved = engine.get_record_by_deposit_id(record.deposit_id_hex)
+    assert saved.gas_funded_sum_wei == 15 * 10**13
+    assert not funder.pending(record.deposit_id_hex)
+    assert _signed(mock_accounting, "native")["amount"] == chain.native - 15 * 10**13
+
+
+@pytest.mark.asyncio
+async def test_a_deposit_with_pending_funding_is_not_reclaimed(engine, chain, monkeypatch):
+    monkeypatch.setattr(gas_tank, "FUNDING_WAIT_SECONDS", 0)
+    record = _funded_record(engine, chain, 0)
+    engine.persist_error(record.deposit_id_hex, "RPC timeout")
+
+    await engine.sweep(_id_bytes(record))
+    engine.persist_error(record.deposit_id_hex, "RPC timeout")
+    claim = await _claim(engine, "native")
+    await settle()
+
+    assert claim.status is BalanceClaimStatus.IN_FLIGHT
+    assert claim.record.deposit_id_hex == record.deposit_id_hex

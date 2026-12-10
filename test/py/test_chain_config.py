@@ -33,6 +33,7 @@ def _make_config(**overrides) -> ChainConfig:
         gas_funding_amount_wei=200_000,
         min_sweep_gas_price_wei=1,  # keep gas_limit * floor * headroom under the cap
         block_time_seconds=12.0,
+        funding_batch_size=10,
     )
     params.update(overrides)
     return ChainConfig(**params)

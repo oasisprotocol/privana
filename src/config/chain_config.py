@@ -39,6 +39,9 @@ class ChainConfig:
     min_sweep_gas_price_wei: int
     # Expected time between blocks; used to finetune polling and timeouts.
     block_time_seconds: float
+    # Gas fundings one round sends back to back, at most the number of pending txs the
+    # chain's nodes hold from one account.
+    funding_batch_size: int
     l2_type: L2Type = L2Type.NONE
     # Alchemy lists native transfers made by contracts ("internal") only on some chains.
     internal_transfers: bool = False
@@ -48,6 +51,8 @@ class ChainConfig:
             raise ValueError(f"chain {self.chain_id}: min_sweep_gas_price_wei must be positive")
         if self.block_time_seconds <= 0:
             raise ValueError(f"chain {self.chain_id}: block_time_seconds must be positive")
+        if self.funding_batch_size <= 0:
+            raise ValueError(f"chain {self.chain_id}: funding_batch_size must be positive")
         # Cap must cover a floor-priced ERC-20 sweep at the funding headroom the
         # sweep engine uses (the L1 fee is added on top at runtime).
         floor_sweep_cost = (
@@ -77,6 +82,7 @@ def _build_chain_configs() -> Dict[int, ChainConfig]:
         23295: ChainConfig(
             chain_id=23295,
             block_time_seconds=6.0,
+            funding_batch_size=10,  # Sapphire's nonce window
             finality_depth=2,  # Sapphire Testnet
             gas_funding_amount_wei=20_000_000_000_000_000,  # cap: 0.02 ROSE (65k gas * 2x * ~150 gwei)
             min_sweep_gas_price_wei=100_000_000_000,  # 100 gwei, Sapphire's minimum gas price
@@ -85,6 +91,7 @@ def _build_chain_configs() -> Dict[int, ChainConfig]:
         84532: ChainConfig(
             chain_id=84532,
             block_time_seconds=0.2,
+            funding_batch_size=16,
             finality_depth=250,  # Base Sepolia (OP Stack), ~50s at 0.2s blocks
             gas_funding_amount_wei=200_000_000_000_000,  # cap: 0.0002 ETH
             min_sweep_gas_price_wei=100_000_000,  # 0.1 gwei
@@ -93,6 +100,7 @@ def _build_chain_configs() -> Dict[int, ChainConfig]:
         11155111: ChainConfig(
             chain_id=11155111,
             block_time_seconds=12.0,
+            funding_batch_size=16,  # geth's per-account slots
             finality_depth=2,  # Ethereum Sepolia Testnet/Localnet UX
             gas_funding_amount_wei=2_000_000_000_000_000,  # cap: 0.002 ETH
             min_sweep_gas_price_wei=100_000_000,  # 0.1 gwei
@@ -100,6 +108,7 @@ def _build_chain_configs() -> Dict[int, ChainConfig]:
         8453: ChainConfig(
             chain_id=8453,
             block_time_seconds=0.2,
+            funding_batch_size=16,
             finality_depth=250,  # Base (OP Stack), ~50s at 0.2s blocks
             gas_funding_amount_wei=200_000_000_000_000,  # cap: 0.0002 ETH
             min_sweep_gas_price_wei=5_000_000,  # Base's pinned minimum base fee
@@ -109,6 +118,7 @@ def _build_chain_configs() -> Dict[int, ChainConfig]:
         1: ChainConfig(
             chain_id=1,
             block_time_seconds=12.0,
+            funding_batch_size=16,  # geth's per-account slots
             finality_depth=32,  # one epoch, ~6.4min at 12s blocks
             gas_funding_amount_wei=1_000_000_000_000_000,  # cap: 0.001 ETH, funds an ERC-20 sweep up to ~7.7 gwei
             min_sweep_gas_price_wei=100_000_000,  # 0.1 gwei
@@ -117,6 +127,7 @@ def _build_chain_configs() -> Dict[int, ChainConfig]:
         999: ChainConfig(
             chain_id=999,
             block_time_seconds=1.0,
+            funding_batch_size=8,  # HyperEVM's nonce window
             finality_depth=10,  # HyperBFT finality is sub-second; margin for RPC lag
             gas_funding_amount_wei=200_000_000_000_000,  # cap: 0.0002 HYPE
             min_sweep_gas_price_wei=100_000_000,  # 0.1 gwei
