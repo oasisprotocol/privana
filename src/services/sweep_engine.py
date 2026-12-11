@@ -457,15 +457,12 @@ class SweepEngine:
 
     def _load_scan(self, token_id_hex: str, deposit_address: str) -> dict:
         """Scan file of this token and address: ``scanned_to_block``, the last block a credited
-        sweep covered, and ``deposits`` with the beneficiary, incoming txes and Sapphire credit
-        tx hash of each credited deposit_id. Empty before one."""
+        sweep covered, ``sweep_tx_hash`` of that sweep, and ``deposits`` with the beneficiary
+        and incoming txes of each credited deposit_id. Empty before one."""
         path = self._scan_path(token_id_hex, deposit_address)
         if not path.exists():
             return {}
         return json.loads(path.read_text())
-
-    def _load_scanned_block(self, token_id_hex: str, deposit_address: str) -> Optional[int]:
-        return self._load_scan(token_id_hex, deposit_address).get("scanned_to_block")
 
     def _save_scanned_block(
         self,
@@ -474,12 +471,14 @@ class SweepEngine:
         block: int | None,
         credited: Optional[SweepRecord] = None,
     ) -> None:
-        """Move the cursor to ``block`` and keep the incoming txes of the ``credited`` sweep."""
+        """Move the cursor to ``block`` and keep the incoming txes and sweep tx hash of the
+        ``credited`` sweep."""
         scan = self._load_scan(token_id_hex, deposit_address)
         if block is not None:
             scan["scanned_to_block"] = block
         deposits = scan.setdefault("deposits", {})
         if credited is not None:
+            scan["sweep_tx_hash"] = credited.sweep_tx_hash
             deposits[credited.deposit_id_hex.lower()] = {
                 "beneficiary": credited.beneficiary,
                 "incoming_txes": credited.incoming_txes,
@@ -544,8 +543,45 @@ class SweepEngine:
         """
         params = _transfer_query(chain_id, token_address, from_block, to_block)
         params["toAddress"] = deposit_address
-        params["order"] = "asc"
         gas_tank = (await self._get_gas_tank_address()).lower()
+        return [
+            {
+                "tx_hash": transfer["hash"],
+                "from_address": transfer["from"],
+                "amount": int(transfer["rawContract"]["value"], 16),
+                "block": int(transfer["blockNum"], 16),
+            }
+            for transfer in await self._asset_transfers(w3, chain_id, params)
+            if transfer["from"].lower() != gas_tank
+        ]
+
+    async def _withdrawn_at(
+        self,
+        w3: AsyncWeb3,
+        chain_id: int,
+        deposit_address: str,
+        token_address: Optional[str],
+        from_block: int,
+        to_block: int,
+        our_sweep_hash: Optional[str],
+    ) -> Optional[int]:
+        """Block of the last transfer of the asset out of ``deposit_address`` in the range that
+        is not ``our_sweep_hash``: an emergency withdraw. Every incoming tx up to that block
+        counts as withdrawn, so a sweep never moves funds held at the address in its place."""
+        params = _transfer_query(chain_id, token_address, from_block, to_block)
+        params["fromAddress"] = deposit_address
+        blocks = [
+            int(transfer["blockNum"], 16)
+            for transfer in await self._asset_transfers(w3, chain_id, params)
+            # An ERC20 sweep is also listed as a native transfer of 0; it takes nothing.
+            if int(transfer["rawContract"]["value"], 16) > 0
+            and transfer["hash"].lower() != (our_sweep_hash or "").lower()
+        ]
+        return max(blocks, default=None)
+
+    async def _asset_transfers(self, w3: AsyncWeb3, chain_id: int, params: dict) -> list[dict]:
+        """Every page of alchemy_getAssetTransfers for ``params``, oldest first."""
+        params = {**params, "order": "asc"}
         transfers: list[dict] = []
         while True:
             response = await w3.provider.make_request(
@@ -556,17 +592,7 @@ class SweepEngine:
                     f"alchemy_getAssetTransfers failed on chain {chain_id}: {response['error']}"
                 )
             result = response["result"]
-            for transfer in result["transfers"]:
-                if transfer["from"].lower() == gas_tank:
-                    continue
-                transfers.append(
-                    {
-                        "tx_hash": transfer["hash"],
-                        "from_address": transfer["from"],
-                        "amount": int(transfer["rawContract"]["value"], 16),
-                        "block": int(transfer["blockNum"], 16),
-                    }
-                )
+            transfers.extend(result["transfers"])
             if not result.get("pageKey"):
                 return transfers
             params["pageKey"] = result["pageKey"]
@@ -581,7 +607,7 @@ class SweepEngine:
         to_block: int,
     ) -> Optional[int]:
         """Block of the last transfer of the asset out of ``deposit_address`` in the range:
-        a sweep or an emergency withdraw."""
+        a sweep or an emergency withdraw. Only the newest is fetched."""
         params = _transfer_query(chain_id, token_address, from_block, to_block)
         params["fromAddress"] = deposit_address
         params["order"] = "desc"
@@ -619,7 +645,8 @@ class SweepEngine:
 
         w3 = self._get_web3(chain_id)
         to_block = await w3.eth.get_block_number() - get_finality_depth(chain_id)
-        scanned = self._load_scanned_block(token_id_hex, deposit_address)
+        scan = self._load_scan(token_id_hex, deposit_address)
+        scanned = scan.get("scanned_to_block")
         if scanned is None:
             # No scan file (first claim after the upgrade, or storage was lost): start after
             # the address's last outgoing transfer. Before the upgrade a sweep took the whole
@@ -636,13 +663,22 @@ class SweepEngine:
         incoming_txes = await self._collect_incoming_txes(
             w3, chain_id, deposit_address, token_address, from_block, to_block
         )
+        withdrawn_at = await self._withdrawn_at(
+            w3,
+            chain_id,
+            deposit_address,
+            token_address,
+            from_block,
+            to_block,
+            scan.get("sweep_tx_hash"),
+        )
+        if withdrawn_at is not None:
+            # Some funds left the address via emergency withdraw. Transfers up to that withdraw
+            # are not creditable anymore, user should use emergency withdraw to obtain all
+            # funds; transfers arrived after the emergency withdraw are claimed next time.
+            incoming_txes = [t for t in incoming_txes if t["block"] > withdrawn_at]
         total = sum(t["amount"] for t in incoming_txes)
         balance = await self._get_balance(w3, token_address, deposit_address, to_block)
-        withdrawn_at = None
-        if total > balance:
-            withdrawn_at = await self._last_outgoing_block(
-                w3, chain_id, deposit_address, token_address, from_block, to_block
-            )
 
         if self._get_address_lock(deposit_address, chain_id).locked():
             return BalanceClaim(BalanceClaimStatus.BUSY)
@@ -656,27 +692,21 @@ class SweepEngine:
             # Failed before any sweep tx existed: nothing on-chain to orphan, clean it up and create a new one below.
             self._delete_record(existing.deposit_id_hex)
 
-        if self._load_scanned_block(token_id_hex, deposit_address) != scanned:
+        if self._load_scan(token_id_hex, deposit_address) != scan:
             # A sweep was credited while we read: these transfers may be in it.
             return BalanceClaim(BalanceClaimStatus.NONE)
 
         if total > balance:
-            # Some funds left the address via emergency withdraw. Transfers up to that withdraw
-            # are not creditable anymore, user should use emergency withdraw to obtain all
-            # funds; transfers arrived after the emergency withdraw are claimed next time.
+            # Funds are missing that no withdraw explains: stop and leave it for a look.
             logger.warning(
-                "Transfers of token %s to %s in blocks %d-%d add up to %d, above the balance %d; "
-                "last transfer out at block %s",
+                "Transfers of token %s to %s in blocks %d-%d add up to %d, above the balance %d",
                 token_id_hex,
                 deposit_address,
                 from_block,
                 to_block,
                 total,
                 balance,
-                withdrawn_at,
             )
-            if withdrawn_at is not None:
-                self._save_scanned_block(token_id_hex, deposit_address, withdrawn_at)
             return BalanceClaim(BalanceClaimStatus.NONE)
 
         settings = load_settings()
@@ -742,7 +772,7 @@ class SweepEngine:
                         if signed_now:
                             await self._fund_gas_and_sign_sweep(record)
                             if record.state is not SweepState.SWEEP_PREPARED:
-                                return  # waiting for funding or a lower gas cost
+                                return  # waiting for funding, a lower gas cost or a quiet nonce
                         if (
                             record.state is SweepState.SWEEP_PREPARED
                             and not await self._broadcast_sweep(record, resend=not signed_now)
@@ -828,9 +858,10 @@ class SweepEngine:
         save it as SWEEP_PREPARED.
 
         Returns with the record unsigned, and nothing saved as an error, when the gas cost is
-        above the funding cap, its funding is still in flight, or the cost is still above the
-        funded amount after a round: a saved error would let the next claim reset the deposit
-        id and fund again. Recovery retries it.
+        above the funding cap, its funding is still in flight, the cost is still above the
+        funded amount after a round, or the address sent a tx in the last finality_depth
+        blocks: a saved error would let the next claim reset the deposit id and fund again.
+        Recovery retries it.
         """
         deposit_address = record.deposit_address
         chain_id = record.chain_id
@@ -915,7 +946,37 @@ class SweepEngine:
             # Claimed before transfers were saved on the record: claim again from the scan.
             self._delete_record(record.deposit_id_hex)
             raise ValueError(f"Sweep {record.deposit_id_hex} has no claimed transfers; claim again")
-        nonce = await w3.eth.get_transaction_count(deposit_address)
+        # A withdraw since the claim may have taken claimed transfers, leaving held funds in
+        # their place. Sign only on a nonce unchanged for finality_depth blocks, so every tx
+        # the address sent is old enough to be listed by alchemy_getAssetTransfers below.
+        head = await w3.eth.get_block_number()
+        nonce = await w3.eth.get_transaction_count(
+            deposit_address, head - get_finality_depth(chain_id)
+        )
+        if await w3.eth.get_transaction_count(deposit_address, "latest") != nonce:
+            logger.info(
+                "%s on chain %d sent a tx in the last %d blocks; sweep %s waits",
+                deposit_address,
+                chain_id,
+                get_finality_depth(chain_id),
+                record.deposit_id_hex,
+            )
+            return
+        withdrawn_at = await self._withdrawn_at(
+            w3,
+            chain_id,
+            deposit_address,
+            record.token_address,
+            record.scanned_to_block + 1,
+            head,
+            self._load_scan(record.token_id_hex, deposit_address).get("sweep_tx_hash"),
+        )
+        if withdrawn_at is not None:
+            self._delete_record(record.deposit_id_hex)
+            raise ValueError(
+                f"Funds left {deposit_address} on chain {chain_id} at block {withdrawn_at} "
+                f"after sweep {record.deposit_id_hex} was claimed; claim again"
+            )
         available = await self._get_balance(w3, record.token_address, deposit_address)
         if is_native:
             available -= sum(
