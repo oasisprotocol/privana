@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fake_chain import (
     DEPOSIT_ADDRESS,
+    DEPOSITOR,
     FIRST_NONCE,
     REAL_SLEEP,
     START_HEAD,
@@ -53,6 +54,7 @@ def _settings(monkeypatch):
         limit_exempt_accounts=(),
         token_infos={"0x" + "11" * 32: {"min_deposit": 0}, "0x" + "22" * 32: {"min_deposit": 0}},
         kyt_max_screenings_per_hour=100,
+        kyt_trusted_senders={},
     )
     monkeypatch.setattr("src.services.sweep_engine.load_settings", lambda: settings)
     return settings
@@ -1514,6 +1516,22 @@ async def test_a_beneficiary_sends_at_most_the_hourly_limit_of_txes_to_kyt(
     await _sweep_until_credited(engine, chain, claim.record)
 
     assert kyt_provider.asked[-1] == _tx_hash(3)
+    assert _credits(mock_accounting) == [(_id_bytes(claim.record), 1005 * 10**6)]
+
+
+@pytest.mark.asyncio
+async def test_a_tx_from_a_trusted_sender_is_clean_without_asking_kyt_or_a_slot(
+    engine, mock_accounting, chain, kyt_provider, _settings
+):
+    _settings.kyt_trusted_senders = {84532: (Web3.to_checksum_address(DEPOSITOR),)}
+    _settings.kyt_max_screenings_per_hour = 1
+    chain._log_transfer("erc20", 5 * 10**6, 2, sender="0x" + "ee" * 20)
+    chain.token += 5 * 10**6
+    claim = await _claim(engine, "erc20")
+
+    await _sweep_until_credited(engine, chain, claim.record)
+
+    assert kyt_provider.asked == [_tx_hash(3)]
     assert _credits(mock_accounting) == [(_id_bytes(claim.record), 1005 * 10**6)]
 
 

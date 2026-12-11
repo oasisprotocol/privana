@@ -893,7 +893,16 @@ class SweepEngine:
     async def _screen_tx(self, record: SweepRecord, tx: dict) -> Optional[KytVerdict]:
         """The provider's verdict on one incoming tx; PENDING when it has none or fails, None
         when the beneficiary used up its screenings for the hour. Both are asked again on a
-        later pass."""
+        later pass. A trusted sender is clean without asking."""
+        trusted = load_settings().kyt_trusted_senders.get(record.chain_id, ())
+        if Web3.to_checksum_address(tx["from_address"]) in trusted:
+            logger.info(
+                "Tx %s of %s is from trusted sender %s; clean",
+                tx["tx_hash"],
+                record.deposit_id_hex,
+                tx["from_address"],
+            )
+            return KytVerdict.CLEAN
         if tx.get("kyt") is None and not self._take_screening_slot(record.beneficiary):
             logger.info(
                 "KYT screening limit reached for %s; tx %s of %s waits",

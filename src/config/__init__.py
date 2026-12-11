@@ -128,6 +128,26 @@ def _build_limit_exempt_accounts() -> Tuple[str, ...]:
     return tuple(Web3.to_checksum_address(address) for address in addresses)
 
 
+def _build_kyt_trusted_senders() -> Dict[int, Tuple[str, ...]]:
+    """Parse KYT_TRUSTED_SENDERS: a JSON object of chain id to the senders whose transfers on
+    that chain are clean without asking KYT, e.g. ``{"8453": ["0x..."]}``. Per chain, since
+    one address can belong to someone else on another chain. Returns checksummed addresses.
+    """
+    try:
+        parsed = json.loads(os.getenv("KYT_TRUSTED_SENDERS"))
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid KYT_TRUSTED_SENDERS JSON: {exc}") from exc
+    trusted: Dict[int, Tuple[str, ...]] = {}
+    for chain_id, addresses in parsed.items():
+        if not isinstance(addresses, list):
+            raise ValueError(f"KYT_TRUSTED_SENDERS for chain {chain_id} must be a list")
+        for address in addresses:
+            if not Web3.is_address(address):
+                raise ValueError(f"KYT_TRUSTED_SENDERS entry {address!r} is not a valid address")
+        trusted[int(chain_id)] = tuple(Web3.to_checksum_address(a) for a in addresses)
+    return trusted
+
+
 def _get_bool(name: str) -> bool:
     value = os.getenv(name)
     normalized = value.strip().lower()
@@ -316,6 +336,7 @@ def load_settings(refresh: bool = False) -> Settings:
             token_infos=_build_token_infos(),
             limit_exempt_accounts=_build_limit_exempt_accounts(),
             kyt_max_screenings_per_hour=_get_int("KYT_MAX_SCREENINGS_PER_HOUR"),
+            kyt_trusted_senders=_build_kyt_trusted_senders(),
             withdrawal_poll_interval=_get_int("WITHDRAWAL_POLL_INTERVAL"),
             withdrawal_resolution_timeout=_get_int("WITHDRAWAL_RESOLUTION_TIMEOUT"),
             min_withdrawal_gas_balance=_get_int("MIN_WITHDRAWAL_GAS_BALANCE"),

@@ -150,7 +150,8 @@ has something to claim; an address runs its sweeps one after another. Poll
 `incoming_txes` in the response while the ROFL's storage has them; otherwise the list is empty.
 Each incoming tx gets a KYT verdict (`kyt`: null until it is sent to KYT, `pending` until KYT
 answers) before anything is swept. A beneficiary's deposits send at most
-`KYT_MAX_SCREENINGS_PER_HOUR` txes to KYT per hour; the rest wait.
+`KYT_MAX_SCREENINGS_PER_HOUR` txes to KYT per hour; the rest wait. Txes from our onramp
+providers' wallets are `clean` without asking KYT.
 Only `clean` ones are swept and credited; `flagged` and `review` ones stay at the deposit
 address for an emergency withdraw. A deposit whose clean txes add up to nothing or to less than
 the minimum deposit ends as `held`, with all of its funds left at the address.

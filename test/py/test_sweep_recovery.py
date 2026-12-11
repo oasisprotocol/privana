@@ -701,6 +701,7 @@ def _engine_on_a_chain(state_dir, monkeypatch):
         limit_exempt_accounts=(),
         token_infos={"0x" + "11" * 32: {"min_deposit": 0}},
         kyt_max_screenings_per_hour=100,
+        kyt_trusted_senders={},
     )
     monkeypatch.setattr(sweep_engine_module, "load_settings", lambda: settings)
     chain = attach_chain(engine, accounting, monkeypatch, auto_mine=True)

@@ -25,6 +25,9 @@ class Settings:
     limit_exempt_accounts: Tuple[str, ...]
     # KYT screenings a beneficiary's deposits may start per hour.
     kyt_max_screenings_per_hour: int
+    # Per chain id, senders whose transfers are clean without asking KYT: our onramp
+    # providers' wallets.
+    kyt_trusted_senders: Dict[int, Tuple[str, ...]]
     withdrawal_poll_interval: int
     withdrawal_resolution_timeout: int
     min_withdrawal_gas_balance: int
