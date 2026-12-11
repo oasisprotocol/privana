@@ -2995,6 +2995,90 @@
         ]
       }
     },
+    "/v1/accounting/deposits/by-tx/{tx_hash}": {
+      "get": {
+        "description": "deposit_ids of the caller's deposits corresponding to the given incoming tx.",
+        "operationId": "get_deposit_ids_by_tx_v1_accounting_deposits_by_tx__tx_hash__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tx_hash",
+            "required": true,
+            "schema": {
+              "title": "Tx Hash",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-SIWE-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Siwe-Token"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "type": "string"
+                  },
+                  "title": "Response Get Deposit Ids By Tx V1 Accounting Deposits By Tx  Tx Hash  Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Deposit Ids By Tx",
+        "tags": [
+          "Accounting"
+        ]
+      }
+    },
     "/v1/accounting/deposits/check": {
       "post": {
         "description": "Claim funds that arrived at the caller's deposit address.\n\nReturns the in-flight deposits as pending statuses: 202 when a sweep was started or is\nin progress, 200 with an empty list when there is none.\nClients poll GET /deposits/status/{deposit_id} for completion.",
@@ -3066,7 +3150,7 @@
     },
     "/v1/accounting/deposits/status/{deposit_id}": {
       "get": {
-        "description": "Poll deposit status by deposit_id, or by the hash of an incoming tx in the deposit.\n\nReturns credited/pending/error based on sweep state.\nFalls through to on-chain check when no in-memory record exists.",
+        "description": "Poll deposit status by deposit_id.\n\nReturns credited/pending/error based on sweep state.\nFalls through to on-chain check when no in-memory record exists.",
         "operationId": "get_deposit_status_v1_accounting_deposits_status__deposit_id__get",
         "parameters": [
           {
