@@ -155,7 +155,14 @@ class FakeChain:
             self.token -= int(amount)
         if ok:
             category = "external" if kind == "native" else "erc20"
-            self._log_transfer(category, int(amount), block, DEPOSIT_ADDRESS, GAS_TANK_ADDRESS)
+            self._log_transfer(
+                category,
+                int(amount),
+                block,
+                DEPOSIT_ADDRESS,
+                GAS_TANK_ADDRESS,
+                _key(Web3.keccak(raw)),
+            )
         self.nonce_blocks.append(block)
         self.receipts[_key(Web3.keccak(raw))] = {"status": 1 if ok else 0, "blockNumber": block}
 
