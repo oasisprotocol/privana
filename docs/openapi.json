@@ -2997,7 +2997,7 @@
     },
     "/v1/accounting/deposits/by-tx/{tx_hash}": {
       "get": {
-        "description": "deposit_ids of the caller's deposits with this incoming tx, for a client that lost them.",
+        "description": "deposit_ids of the caller's deposits corresponding to the given incoming tx.",
         "operationId": "get_deposit_ids_by_tx_v1_accounting_deposits_by_tx__tx_hash__get",
         "parameters": [
           {
