@@ -494,7 +494,7 @@ def test_deposit_status_credited_on_chain(monkeypatch, tmp_path) -> None:
         deposit_id_hex=DEPOSIT_ID_HEX,
         incoming_txes=[incoming_tx],
     )
-    engine._save_scanned_block(TOKEN_ID_HEX, credited.deposit_address, 7, credited=credited)
+    engine._save_scanned_block(TOKEN_ID_HEX, credited.deposit_address, 7, finished=credited)
 
     client = _make_authed_client(monkeypatch)
     response = client.get(f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}")

@@ -3,6 +3,7 @@
 import asyncio
 import os
 import tempfile
+from types import SimpleNamespace
 
 # src.config runs load_dotenv() at import, which would pull in a developer's
 # untracked .env and make results depend on the machine. Block it so every run
@@ -20,6 +21,7 @@ import src.auth.jwt_keys as jwt_keys
 import src.auth.jwt_service as jwt_service
 import src.auth.rate_limiter as rate_limiter
 import src.auth.token_store as token_store
+import src.clients.kyt as kyt
 import src.config
 import src.services.onramp_intent as onramp_intent
 import src.services.rpc_identity as rpc_identity
@@ -111,3 +113,20 @@ def disable_rofl_keys(monkeypatch):
     # Initialize provider-neutral on-ramp intent keys
     intent_key_manager = onramp_intent.get_onramp_intent_key_manager()
     _run_async(intent_key_manager.initialize(use_rofl=False))
+
+
+@pytest.fixture(autouse=True)
+def kyt_provider(monkeypatch):
+    """The KYT provider in tests: a tx is clean unless ``verdicts`` maps its hash to another
+    verdict or to an error to raise. ``asked`` lists the tx hashes asked about."""
+    provider = SimpleNamespace(verdicts={}, asked=[])
+
+    async def screen(_chain_id, tx_hash, *_args):
+        provider.asked.append(tx_hash)
+        verdict = provider.verdicts.get(tx_hash, kyt.KytVerdict.CLEAN)
+        if isinstance(verdict, Exception):
+            raise verdict
+        return verdict
+
+    monkeypatch.setattr(kyt, "screen", screen)
+    return provider

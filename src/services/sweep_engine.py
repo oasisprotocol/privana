@@ -4,6 +4,10 @@ State machine per deposit (one record per token and deposit address, with a rand
 32-byte deposit_id):
     (no record) → SCHEDULED → GAS_FUNDED → SWEEP_PREPARED → SWEPT → (credit) → record deleted
 
+    Before the gas funding, every incoming tx gets a KYT verdict. The provider may take
+    minutes, so a pass that is still missing one ends there and the next pass asks again.
+    Only clean txes are swept and credited; flagged ones stay at the deposit address.
+
     Funding, signing and sending a sweep hold the per-address lock until the sweep tx is
     mined, so the next sweep of the address signs with the nonce after it. The wait until
     the tx is final and the credit run without the lock: another asset at the same address
@@ -43,6 +47,8 @@ from web3 import AsyncWeb3, Web3
 from web3.exceptions import TransactionNotFound
 from web3.types import RPCEndpoint
 
+from src.clients import kyt
+from src.clients.kyt import KytVerdict
 from src.clients.rofl import TransactionRevertedError
 from src.clients.web3_provider import redact_urls
 from src.config import load_settings
@@ -228,11 +234,12 @@ class SweepRecord:
     beneficiary: str
     chain_type: str
     version: int
-    amount: Optional[int] = None  # sum of ``incoming_txes``
+    amount: Optional[int] = None  # sum of the clean ``incoming_txes`` once screened
     token_id_hex: str = ""  # hex-encoded bytes32
     token_address: Optional[str] = None  # None for native
     deposit_id_hex: str = ""  # hex-encoded bytes32
-    # Txes to the deposit address this sweep moves: tx_hash, from_address, amount, block.
+    # Txes to the deposit address this sweep claimed: tx_hash, from_address, amount, block,
+    # and the KYT verdict once there is one (kyt). Only the clean ones are swept.
     incoming_txes: list[dict] = field(default_factory=list)
     scanned_to_block: int = 0  # last block the incoming txes were read up to
     sweep_tx: Optional[str] = None  # signed raw sweep tx, rebroadcast if the node loses it
@@ -456,9 +463,10 @@ class SweepEngine:
         return self._state_dir / f"scan_{token}_{address}.json"
 
     def _load_scan(self, token_id_hex: str, deposit_address: str) -> dict:
-        """Scan file of this token and address: ``scanned_to_block``, the last block a credited
-        sweep covered, ``sweep_tx_hash`` of that sweep, and ``deposits`` with the beneficiary
-        and incoming txes of each credited deposit_id. Empty before one."""
+        """Scan file of this token and address: ``scanned_to_block``, the last block a finished
+        deposit covered, ``sweep_tx_hash`` of the last credited sweep, and ``deposits`` with the
+        beneficiary and incoming txes of each finished deposit_id, credited or held by KYT.
+        Empty before one."""
         path = self._scan_path(token_id_hex, deposit_address)
         if not path.exists():
             return {}
@@ -469,19 +477,20 @@ class SweepEngine:
         token_id_hex: str,
         deposit_address: str,
         block: int | None,
-        credited: Optional[SweepRecord] = None,
+        finished: Optional[SweepRecord] = None,
     ) -> None:
-        """Move the cursor to ``block`` and keep the incoming txes and sweep tx hash of the
-        ``credited`` sweep."""
+        """Move the cursor to ``block`` and keep the incoming txes of the ``finished`` deposit,
+        and its sweep tx hash if it was swept."""
         scan = self._load_scan(token_id_hex, deposit_address)
         if block is not None:
             scan["scanned_to_block"] = block
         deposits = scan.setdefault("deposits", {})
-        if credited is not None:
-            scan["sweep_tx_hash"] = credited.sweep_tx_hash
-            deposits[credited.deposit_id_hex.lower()] = {
-                "beneficiary": credited.beneficiary,
-                "incoming_txes": credited.incoming_txes,
+        if finished is not None:
+            if finished.sweep_tx_hash:
+                scan["sweep_tx_hash"] = finished.sweep_tx_hash
+            deposits[finished.deposit_id_hex.lower()] = {
+                "beneficiary": finished.beneficiary,
+                "incoming_txes": finished.incoming_txes,
             }
         path = self._scan_path(token_id_hex, deposit_address)
         tmp = path.with_suffix(".tmp")
@@ -740,7 +749,7 @@ class SweepEngine:
         """Drive a deposit from its saved state to the credit.
 
         Possible states and subsequent actions:
-        - SCHEDULED -> fund gas
+        - SCHEDULED -> screen the incoming txes, then fund gas
         - GAS_FUNDED -> prepare and sign sweep tx
         - SWEEP_PREPARED -> send sweep tx until mined, then wait until it is final
         - SWEPT -> credit assets to the user in Privana
@@ -757,6 +766,11 @@ class SweepEngine:
         async with lock:
             record = self.get_record_by_deposit_id(deposit_id_hex)
             if record is None:
+                return
+            if record.state in (
+                SweepState.SCHEDULED,
+                SweepState.GAS_FUNDED,
+            ) and not await self._screen(record):
                 return
             try:
                 if not await self._is_mined(record):
@@ -805,7 +819,7 @@ class SweepEngine:
                     record.token_id_hex,
                     record.deposit_address,
                     record.scanned_to_block or None,
-                    credited=record,
+                    finished=record,
                 )
 
                 # Only clean up on full success — partial failures (sweep ok, credit failed)
@@ -819,6 +833,79 @@ class SweepEngine:
                     "Sweep failed for %s on chain %d", record.deposit_address, record.chain_id
                 )
                 raise
+
+    async def _screen(self, record: SweepRecord) -> bool:
+        """Get a KYT verdict for each incoming tx; True once all clean ones can be swept.
+
+        The txes without a verdict are asked about at once and the record is saved after,
+        so a restart never asks again about a tx that has one. Once all have one, the
+        amount becomes the sum of the clean txes. With nothing to sweep, the deposit ends
+        here: the scan file keeps its txes and moves past them, and the record is deleted.
+        """
+        if not record.incoming_txes:
+            # Claimed before the txes were saved on the record: claim them again to screen them.
+            logger.warning(
+                "Sweep %s has no incoming txes to screen; deleted", record.deposit_id_hex
+            )
+            self._delete_record(record.deposit_id_hex)
+            return False
+        unscreened = [t for t in record.incoming_txes if t.get("kyt") is None]
+        if unscreened:
+            verdicts = await asyncio.gather(*(self._screen_tx(record, t) for t in unscreened))
+            for tx, verdict in zip(unscreened, verdicts):
+                if verdict is not KytVerdict.PENDING:
+                    tx["kyt"] = verdict.value
+            self._save_record(record)
+            if KytVerdict.PENDING in verdicts:
+                return False
+
+        amount = sum(t["amount"] for t in record.incoming_txes if t["kyt"] == KytVerdict.CLEAN)
+        if amount == 0 or (
+            record.token_address is None and amount <= GAS_FUNDING_AMOUNT_WEI[record.chain_id]
+        ):
+            logger.info("Nothing left to sweep after KYT for %s", record.deposit_id_hex)
+            self._save_scanned_block(
+                record.token_id_hex,
+                record.deposit_address,
+                record.scanned_to_block,
+                finished=record,
+            )
+            self._delete_record(record.deposit_id_hex)
+            return False
+        if record.amount != amount:
+            record.amount = amount
+            self._save_record(record)
+        return True
+
+    async def _screen_tx(self, record: SweepRecord, tx: dict) -> KytVerdict:
+        """The provider's verdict on one incoming tx; PENDING when it has none or fails."""
+        try:
+            verdict = await kyt.screen(
+                record.chain_id,
+                tx["tx_hash"],
+                tx["from_address"],
+                record.token_address,
+                tx["amount"],
+            )
+        except Exception as exc:
+            logger.warning(
+                "KYT screening of tx %s for %s failed: %s",
+                tx["tx_hash"],
+                record.deposit_id_hex,
+                redact_urls(exc),
+            )
+            return KytVerdict.PENDING
+        logger.log(
+            logging.INFO if verdict in (KytVerdict.CLEAN, KytVerdict.PENDING) else logging.WARNING,
+            "KYT verdict %s for tx %s from %s of %d at %s for %s",
+            verdict.value,
+            tx["tx_hash"],
+            tx["from_address"],
+            tx["amount"],
+            record.deposit_address,
+            record.deposit_id_hex,
+        )
+        return verdict
 
     async def _is_mined(self, record: SweepRecord) -> bool:
         """Whether the record's sweep tx is on-chain, so finishing it needs no address lock.
