@@ -473,7 +473,7 @@ def _status_processor(monkeypatch, tmp_path, is_deposit_processed) -> SweepEngin
 
 def test_deposit_status_credited_on_chain(monkeypatch, tmp_path) -> None:
     """With no local record and the deposit credited on-chain, return credited with the incoming
-    txes and credit tx this ROFL kept."""
+    txes this ROFL kept."""
     engine = _status_processor(
         monkeypatch, tmp_path, lambda deposit_id: deposit_id == bytes.fromhex(DEPOSIT_ID_HEX[2:])
     )
