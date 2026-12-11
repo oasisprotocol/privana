@@ -1525,14 +1525,35 @@ async def test_a_tx_from_a_trusted_sender_is_clean_without_asking_kyt_or_a_slot(
 ):
     _settings.kyt_trusted_senders = {84532: (Web3.to_checksum_address(DEPOSITOR),)}
     _settings.kyt_max_screenings_per_hour = 1
-    chain._log_transfer("erc20", 5 * 10**6, 2, sender="0x" + "ee" * 20)
-    chain.token += 5 * 10**6
+    chain.deposit(5 * 10**6, native=False, block=2, sender="0x" + "ee" * 20)
     claim = await _claim(engine, "erc20")
 
     await _sweep_until_credited(engine, chain, claim.record)
 
     assert kyt_provider.asked == [_tx_hash(3)]
     assert _credits(mock_accounting) == [(_id_bytes(claim.record), 1005 * 10**6)]
+
+
+@pytest.mark.asyncio
+async def test_a_flagged_sender_is_flagged_again_without_asking_even_after_a_crash(
+    engine, mock_accounting, chain, kyt_provider
+):
+    """The sender is blacklisted before the verdict is saved, so a crash in between doesn't
+    lose it."""
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.FLAGGED
+    claim = await _claim(engine, "erc20")
+    with patch.object(engine, "_save_record", side_effect=OSError("crash")):
+        with pytest.raises(OSError):
+            await engine.sweep(_id_bytes(claim.record))
+    kyt_provider.verdicts.clear()
+    kyt_provider.asked.clear()
+
+    await engine.sweep(_id_bytes(claim.record))
+
+    assert kyt_provider.asked == []
+    mock_accounting.generate_gas_funding_tx.assert_not_called()
+    entry = engine.get_finished_deposit(claim.record.deposit_id_hex, claim.record.beneficiary)
+    assert [t["kyt"] for t in entry["incoming_txes"]] == ["flagged"]
 
 
 @pytest.mark.asyncio
@@ -1567,7 +1588,7 @@ async def test_the_minimum_deposit_applies_to_the_clean_amount(
     if exempt:
         _settings.limit_exempt_accounts = (Web3.to_checksum_address("0x" + "bb" * 20),)
     kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.FLAGGED
-    chain.deposit(10**6, native=False, block=2)
+    chain.deposit(10**6, native=False, block=2, sender="0x" + "ee" * 20)
     claim = await _claim(engine, "erc20")
 
     if exempt:

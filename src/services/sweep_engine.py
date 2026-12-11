@@ -893,7 +893,16 @@ class SweepEngine:
     async def _screen_tx(self, record: SweepRecord, tx: dict) -> Optional[KytVerdict]:
         """The provider's verdict on one incoming tx; PENDING when it has none or fails, None
         when the beneficiary used up its screenings for the hour. Both are asked again on a
-        later pass. A trusted sender is clean without asking."""
+        later pass. A blacklisted sender is flagged and a trusted one is clean without asking.
+        """
+        if tx["from_address"].lower() in self._blacklisted_senders(record.chain_id):
+            logger.warning(
+                "Tx %s of %s is from blacklisted sender %s; flagged",
+                tx["tx_hash"],
+                record.deposit_id_hex,
+                tx["from_address"],
+            )
+            return KytVerdict.FLAGGED
         trusted = load_settings().kyt_trusted_senders.get(record.chain_id, ())
         if Web3.to_checksum_address(tx["from_address"]) in trusted:
             logger.info(
@@ -927,6 +936,9 @@ class SweepEngine:
                 redact_urls(exc),
             )
             return KytVerdict.PENDING
+        if verdict is KytVerdict.FLAGGED:
+            # Before the verdict is saved: a crash in between asks KYT again, which flags it again.
+            self._blacklist_sender(record.chain_id, tx["from_address"])
         logger.log(
             logging.INFO if verdict in (KytVerdict.CLEAN, KytVerdict.PENDING) else logging.WARNING,
             "KYT verdict %s for tx %s from %s of %d at %s for %s",
@@ -938,6 +950,27 @@ class SweepEngine:
             record.deposit_id_hex,
         )
         return verdict
+
+    def _load_blacklist(self) -> dict[str, list[str]]:
+        """Per chain id, the senders KYT flagged: their later transfers on that chain are
+        flagged without asking. Per chain, since one address can belong to someone else on
+        another chain."""
+        path = self._state_dir / "kyt_blacklist.json"
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def _blacklisted_senders(self, chain_id: int) -> list[str]:
+        return self._load_blacklist().get(str(chain_id), [])
+
+    def _blacklist_sender(self, chain_id: int, sender: str) -> None:
+        blacklist = self._load_blacklist()
+        senders = blacklist.setdefault(str(chain_id), [])
+        if sender.lower() in senders:
+            return
+        senders.append(sender.lower())
+        path = self._state_dir / "kyt_blacklist.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(blacklist))
+        os.replace(str(tmp), str(path))
 
     def _take_screening_slot(self, beneficiary: str) -> bool:
         """Count a KYT screening for ``beneficiary``, unless it has used up the hourly limit.
