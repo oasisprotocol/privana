@@ -126,6 +126,7 @@ def kyt_provider(monkeypatch):
         verdicts = {
             t["tx_hash"]: provider.verdicts.get(t["tx_hash"], kyt.KytVerdict.CLEAN) for t in txes
         }
+        verdicts = {h: v for h, v in verdicts.items() if v is not None}  # None: left out
         for verdict in verdicts.values():
             if isinstance(verdict, Exception):
                 raise verdict

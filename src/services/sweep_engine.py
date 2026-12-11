@@ -173,6 +173,14 @@ def _transfer_query(
     }
 
 
+def _tx_id(tx: dict) -> tuple:
+    return (tx["tx_hash"].lower(), tx["from_address"].lower(), tx["amount"])
+
+
+def _tx_ids(txes: list[dict]) -> set:
+    return {_tx_id(t) for t in txes}
+
+
 class BalanceClaimStatus(str, Enum):
     """Outcome of claim_balance().
 
@@ -405,6 +413,17 @@ class SweepEngine:
             except Exception:
                 continue  # load_incomplete_sweeps quarantines corrupt files
 
+    def _waits_on_kyt(self, record: SweepRecord) -> bool:
+        """Whether only KYT holds the deposit back: screened but no tx clean yet, so nothing is
+        funded or signed, and no task is driving it right now."""
+        return (
+            record.state is SweepState.SCHEDULED
+            and not record.error
+            and any(t.get("kyt") == KytVerdict.PENDING for t in record.incoming_txes)
+            and not any(t.get("kyt") == KytVerdict.CLEAN for t in record.incoming_txes)
+            and not self._get_deposit_id_lock(record.deposit_id_hex).locked()
+        )
+
     def get_record(self, token_id_hex: str, deposit_address: str) -> Optional[SweepRecord]:
         """The unfinished sweep of one token at one deposit address, if any."""
         for record in self._records():
@@ -480,7 +499,8 @@ class SweepEngine:
         finished: Optional[SweepRecord] = None,
     ) -> None:
         """Move the cursor to ``block`` and keep the incoming txes of the ``finished`` deposit,
-        and its sweep tx hash if it was swept."""
+        and its sweep tx hash if it was swept; not its txes KYT is still deciding, which move to
+        a deposit of their own."""
         scan = self._load_scan(token_id_hex, deposit_address)
         if block is not None:
             scan["scanned_to_block"] = block
@@ -490,7 +510,9 @@ class SweepEngine:
                 scan["sweep_tx_hash"] = finished.sweep_tx_hash
             deposits[finished.deposit_id_hex.lower()] = {
                 "beneficiary": finished.beneficiary,
-                "incoming_txes": finished.incoming_txes,
+                "incoming_txes": [
+                    t for t in finished.incoming_txes if t.get("kyt") != KytVerdict.PENDING
+                ],
             }
         path = self._scan_path(token_id_hex, deposit_address)
         tmp = path.with_suffix(".tmp")
@@ -649,7 +671,11 @@ class SweepEngine:
         the last credited sweep.
         """
         in_flight = self.get_record(token_id_hex, deposit_address)
-        if in_flight is not None and (not in_flight.error or in_flight.sweep_tx_hash):
+        if (
+            in_flight is not None
+            and (not in_flight.error or in_flight.sweep_tx_hash)
+            and not self._waits_on_kyt(in_flight)
+        ):
             return BalanceClaim(BalanceClaimStatus.IN_FLIGHT, in_flight)
 
         w3 = self._get_web3(chain_id)
@@ -692,18 +718,44 @@ class SweepEngine:
         if self._get_address_lock(deposit_address, chain_id).locked():
             return BalanceClaim(BalanceClaimStatus.BUSY)
 
-        # No sweep lock; clear any stale records. No await from here to the save, so no
-        # other claim can schedule the same asset meanwhile.
-        existing = self.get_record(token_id_hex, deposit_address)
-        if existing is not None:
-            if not existing.error or existing.sweep_tx_hash:
-                return BalanceClaim(BalanceClaimStatus.IN_FLIGHT, existing)
-            # Failed before any sweep tx existed: nothing on-chain to orphan, clean it up and create a new one below.
-            self._delete_record(existing.deposit_id_hex)
-
+        # No await from here to the save, so no other claim can schedule the same asset
+        # meanwhile.
         if self._load_scan(token_id_hex, deposit_address) != scan:
             # A sweep was credited while we read: these transfers may be in it.
             return BalanceClaim(BalanceClaimStatus.NONE)
+
+        deposit_id_hex = _to_hex(os.urandom(32))
+        replaced = None  # deleted only once its replacement is saved
+        existing = self.get_record(token_id_hex, deposit_address)
+        if existing is not None:
+            if self._get_deposit_id_lock(existing.deposit_id_hex).locked():
+                # A task drives it right now, maybe waiting on KYT: it would save it back.
+                return BalanceClaim(BalanceClaimStatus.IN_FLIGHT, existing)
+            waits_on_kyt = self._waits_on_kyt(existing)
+            if not waits_on_kyt and (not existing.error or existing.sweep_tx_hash):
+                return BalanceClaim(BalanceClaimStatus.IN_FLIGHT, existing)
+            # Nothing on-chain to orphan: a record that failed before any sweep tx existed, or
+            # one only KYT holds back, is replaced by one with its txes and those that came
+            # since. Its txes may lie behind the cursor (passed on by a credited deposit), so
+            # they come from the record, less the ones a withdraw since took.
+            fresh = _tx_ids(incoming_txes)
+            kept = [
+                t
+                for t in existing.incoming_txes
+                if _tx_id(t) not in fresh and (withdrawn_at is None or t["block"] > withdrawn_at)
+            ]
+            verdicts = {_tx_id(t): t["kyt"] for t in existing.incoming_txes if t.get("kyt")}
+            incoming_txes = kept + incoming_txes
+            for tx in incoming_txes:
+                if _tx_id(tx) in verdicts:
+                    tx["kyt"] = verdicts[_tx_id(tx)]
+            total = sum(t["amount"] for t in incoming_txes)
+            if waits_on_kyt:
+                if _tx_ids(incoming_txes) == _tx_ids(existing.incoming_txes):
+                    return BalanceClaim(BalanceClaimStatus.IN_FLIGHT, existing)
+                deposit_id_hex = existing.deposit_id_hex  # the same deposit, saved over below
+            else:
+                replaced = existing.deposit_id_hex
 
         if total > balance:
             # Funds are missing that no withdraw explains: stop and leave it for a look.
@@ -731,6 +783,7 @@ class SweepEngine:
             # Avoid infinite deposits of dust for undefined minimums and exempt accounts.
             and (token_address is not None or t["amount"] > GAS_FUNDING_AMOUNT_WEI[chain_id])
         ]
+
         if not incoming_txes:
             return BalanceClaim(BalanceClaimStatus.NONE, amount=total)
         amount = sum(t["amount"] for t in incoming_txes)
@@ -745,11 +798,13 @@ class SweepEngine:
             amount=amount,
             token_id_hex=token_id_hex,
             token_address=token_address,
-            deposit_id_hex=_to_hex(os.urandom(32)),
+            deposit_id_hex=deposit_id_hex,
             incoming_txes=incoming_txes,
             scanned_to_block=to_block,
         )
         self._save_record(record)
+        if replaced is not None:
+            self._delete_record(replaced)
         return BalanceClaim(BalanceClaimStatus.STARTED, record, amount=amount)
 
     async def sweep(self, deposit_id: bytes) -> None:
@@ -828,6 +883,7 @@ class SweepEngine:
                     record.scanned_to_block or None,
                     finished=record,
                 )
+                self._save_pending_as_successor(record)
 
                 # Only clean up on full success — partial failures (sweep ok, credit failed)
                 # leave the record for recovery
@@ -841,13 +897,41 @@ class SweepEngine:
                 )
                 raise
 
+    def _save_pending_as_successor(self, record: SweepRecord) -> None:
+        """Save the txes of a credited deposit that KYT is still deciding as a deposit of their
+        own, which recovery then drives like any other. Its id derives from the credited one, so
+        after a crash before the credited record is deleted, the successor already saved is kept
+        as it is."""
+        pending = [t for t in record.incoming_txes if t.get("kyt") == KytVerdict.PENDING]
+        successor_id = _to_hex(Web3.keccak(hexstr=record.deposit_id_hex))
+        if not pending or self._record_path(successor_id).exists():
+            return
+        self._save_record(
+            SweepRecord(
+                deposit_address=record.deposit_address,
+                chain_id=record.chain_id,
+                state=SweepState.SCHEDULED,
+                beneficiary=record.beneficiary,
+                chain_type=record.chain_type,
+                version=record.version,
+                amount=sum(t["amount"] for t in pending),
+                token_id_hex=record.token_id_hex,
+                token_address=record.token_address,
+                deposit_id_hex=successor_id,
+                incoming_txes=pending,
+                scanned_to_block=record.scanned_to_block,
+            )
+        )
+
     async def _screen(self, record: SweepRecord) -> bool:
-        """Get a KYT verdict for each incoming tx; True once all clean ones can be swept.
+        """Get a KYT verdict for each incoming tx; True once the clean ones can be swept.
 
         The txes without a verdict are sent to the KYT service in one call and the record is
         saved after, so a restart never asks again about a tx that has one; a pending one, or
-        any when the service can't be reached, is asked about again on the next pass. Once all have one, the
-        amount becomes the sum of the clean txes. With nothing to sweep, the deposit ends
+        any when the service can't be reached, is asked about again on the next pass. The
+        clean ones are swept as soon as there is one, and the amount becomes their sum; txes
+        still pending then move to a deposit of their own once it is credited. With no clean tx, the deposit waits
+        while any is pending (a claim meanwhile adds new transfers to it), and otherwise ends
         here: the scan file keeps its txes and moves past them, and the record is deleted.
         """
         if not record.incoming_txes:
@@ -857,17 +941,18 @@ class SweepEngine:
             )
             self._delete_record(record.deposit_id_hex)
             return False
-        unscreened = [t for t in record.incoming_txes if t.get("kyt") is None]
+        unscreened = [t for t in record.incoming_txes if t.get("kyt") in (None, KytVerdict.PENDING)]
         if unscreened:
             try:
                 verdicts = await kyt.screen(
                     record.chain_id, record.token_address, record.beneficiary, unscreened
                 )
             except Exception as exc:
+                # The ones already clean are swept anyway; the rest are asked about next pass.
                 logger.warning(
                     "KYT screening of %s failed: %s", record.deposit_id_hex, redact_urls(exc)
                 )
-                return False
+                verdicts = {}
             for tx in unscreened:
                 verdict = verdicts.get(tx["tx_hash"], KytVerdict.PENDING)
                 logger.log(
@@ -882,13 +967,12 @@ class SweepEngine:
                     record.deposit_address,
                     record.deposit_id_hex,
                 )
-                if verdict is not KytVerdict.PENDING:
-                    tx["kyt"] = verdict.value
+                tx["kyt"] = verdict.value
             self._save_record(record)
-            if any(t.get("kyt") is None for t in record.incoming_txes):
-                return False
 
-        amount = sum(t["amount"] for t in record.incoming_txes if t["kyt"] == KytVerdict.CLEAN)
+        amount = sum(t["amount"] for t in record.incoming_txes if t.get("kyt") == KytVerdict.CLEAN)
+        if amount == 0 and any(t.get("kyt") == KytVerdict.PENDING for t in record.incoming_txes):
+            return False
         if amount == 0:
             logger.info("No clean tx in %s; nothing swept", record.deposit_id_hex)
             self._save_scanned_block(

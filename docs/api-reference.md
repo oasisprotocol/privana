@@ -153,7 +153,10 @@ has something to claim; an address runs its sweeps one after another. Poll
 `incoming_txes` in the response while the ROFL's storage has them; otherwise the list is empty.
 A client can get deposit id at later time from `GET /deposits/by-tx/{tx_hash}`: the ids of the
 caller's deposits, in flight or credited, provided incoming tx (one tx can trigger several deposits).
-Each incoming tx gets a KYT verdict (`kyt`, null until there is one) before anything is swept.
+Each incoming tx gets a KYT verdict (`kyt`: null until it is sent to KYT, `pending` until KYT
+decides) before anything is swept. As soon as one is `clean`, the clean ones are swept; a
+`pending` one then moves to the next deposit. While none is `clean`, later transfers join the
+waiting deposit.
 Only `clean` ones are swept and credited; `flagged` and `review` ones stay at the deposit
 address for an emergency withdraw. A deposit whose txes were all held ends as `held`.
 
