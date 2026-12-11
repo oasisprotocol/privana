@@ -166,6 +166,7 @@ def injected_chain(monkeypatch, same_chain_config) -> ChainConfig:
                 Web3.to_hex(NATIVE_TOKEN_ID): {"min_deposit": NATIVE_MIN_DEPOSIT},
                 Web3.to_hex(ERC20_TOKEN_ID): {"min_deposit": ONE_HONOR},
             },
+            kyt_max_screenings_per_hour=100,
         ),
     )
     monkeypatch.setattr(

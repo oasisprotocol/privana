@@ -23,6 +23,8 @@ class Settings:
     gas_prices_wei: Dict[int, int]
     token_infos: Dict[str, Dict[str, Any]]
     limit_exempt_accounts: Tuple[str, ...]
+    # KYT screenings a beneficiary's deposits may start per hour.
+    kyt_max_screenings_per_hour: int
     withdrawal_poll_interval: int
     withdrawal_resolution_timeout: int
     min_withdrawal_gas_balance: int

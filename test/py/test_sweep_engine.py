@@ -35,6 +35,7 @@ from src.config.chain_config import (
 )
 from src.services.sweep_engine import (
     FINALITY_TIMEOUT_MARGIN,
+    KYT_SCREENING_WINDOW_SECONDS,
     BalanceClaimStatus,
     FinalityProgress,
     SweepEngine,
@@ -51,6 +52,7 @@ def _settings(monkeypatch):
     settings = SimpleNamespace(
         limit_exempt_accounts=(),
         token_infos={"0x" + "11" * 32: {"min_deposit": 0}, "0x" + "22" * 32: {"min_deposit": 0}},
+        kyt_max_screenings_per_hour=100,
     )
     monkeypatch.setattr("src.services.sweep_engine.load_settings", lambda: settings)
     return settings
@@ -1479,12 +1481,39 @@ async def test_a_tx_without_a_verdict_holds_the_sweep_until_a_later_pass(
     assert kyt_provider.asked == [_tx_hash(3)]
     mock_accounting.generate_gas_funding_tx.assert_not_called()
     saved = engine.get_record_by_deposit_id(claim.record.deposit_id_hex)
-    assert [t.get("kyt") for t in saved.incoming_txes] == ["clean", None]
+    assert [t.get("kyt") for t in saved.incoming_txes] == ["clean", "pending"]
     assert saved.error is None
 
     kyt_provider.verdicts[_tx_hash(3)] = KytVerdict.CLEAN
     await _sweep_until_credited(engine, chain, claim.record)
 
+    assert _credits(mock_accounting) == [(_id_bytes(claim.record), 1005 * 10**6)]
+
+
+@pytest.mark.asyncio
+async def test_a_beneficiary_sends_at_most_the_hourly_limit_of_txes_to_kyt(
+    engine, mock_accounting, chain, kyt_provider, _settings
+):
+    """Over the limit a tx waits for a later hour. A tx KYT has not answered for yet is asked
+    again without counting a second time."""
+    _settings.kyt_max_screenings_per_hour = 1
+    chain.deposit(5 * 10**6, native=False, block=2)
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.PENDING
+    claim = await _claim(engine, "erc20")
+
+    await engine.sweep(_id_bytes(claim.record))
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.CLEAN
+    await engine.sweep(_id_bytes(claim.record))
+
+    assert kyt_provider.asked == [_tx_hash(2), _tx_hash(2)]
+    saved = engine.get_record_by_deposit_id(claim.record.deposit_id_hex)
+    assert [t.get("kyt") for t in saved.incoming_txes] == ["clean", None]
+    mock_accounting.generate_gas_funding_tx.assert_not_called()
+
+    chain.now += KYT_SCREENING_WINDOW_SECONDS
+    await _sweep_until_credited(engine, chain, claim.record)
+
+    assert kyt_provider.asked[-1] == _tx_hash(3)
     assert _credits(mock_accounting) == [(_id_bytes(claim.record), 1005 * 10**6)]
 
 

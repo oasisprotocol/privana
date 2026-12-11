@@ -225,6 +225,9 @@ class FinalityProgress(NamedTuple):
 
 DEFAULT_STATE_DIR = os.getenv("SWEEP_STATE_DIR", "/data/sweep-engine")
 
+# Window of KYT_MAX_SCREENINGS_PER_HOUR.
+KYT_SCREENING_WINDOW_SECONDS = 3600
+
 # Status polls ask for the chain head only to show confirmations, so a few seconds
 # of staleness doesn't matter and a block number is shared between all polling users.
 LATEST_BLOCK_NUMBER_CACHE_TTL_SECONDS = 2
@@ -842,9 +845,10 @@ class SweepEngine:
     async def _screen(self, record: SweepRecord) -> bool:
         """Get a KYT verdict for each incoming tx; True once all clean ones can be swept.
 
-        The txes without a verdict are asked about at once and the record is saved after,
-        so a restart never asks again about a tx that has one. Once all have one, the
-        amount becomes the sum of the clean txes. With nothing to sweep, the deposit ends
+        The txes without a verdict are asked about at once and the record is saved after, so a
+        restart never asks again about a tx that has one. A tx KYT has not answered for yet is
+        saved as pending, so asking again doesn't count against the hourly limit. Once all have
+        one, the amount becomes the sum of the clean txes. With nothing to sweep, the deposit ends
         here: the scan file keeps its txes and moves past them, and the record is deleted.
         """
         if not record.incoming_txes:
@@ -854,14 +858,14 @@ class SweepEngine:
             )
             self._delete_record(record.deposit_id_hex)
             return False
-        unscreened = [t for t in record.incoming_txes if t.get("kyt") is None]
+        unscreened = [t for t in record.incoming_txes if t.get("kyt") in (None, KytVerdict.PENDING)]
         if unscreened:
             verdicts = await asyncio.gather(*(self._screen_tx(record, t) for t in unscreened))
             for tx, verdict in zip(unscreened, verdicts):
-                if verdict is not KytVerdict.PENDING:
+                if verdict is not None:
                     tx["kyt"] = verdict.value
             self._save_record(record)
-            if KytVerdict.PENDING in verdicts:
+            if any(v in (None, KytVerdict.PENDING) for v in verdicts):
                 return False
 
         amount = sum(t["amount"] for t in record.incoming_txes if t["kyt"] == KytVerdict.CLEAN)
@@ -886,8 +890,18 @@ class SweepEngine:
             self._save_record(record)
         return True
 
-    async def _screen_tx(self, record: SweepRecord, tx: dict) -> KytVerdict:
-        """The provider's verdict on one incoming tx; PENDING when it has none or fails."""
+    async def _screen_tx(self, record: SweepRecord, tx: dict) -> Optional[KytVerdict]:
+        """The provider's verdict on one incoming tx; PENDING when it has none or fails, None
+        when the beneficiary used up its screenings for the hour. Both are asked again on a
+        later pass."""
+        if tx.get("kyt") is None and not self._take_screening_slot(record.beneficiary):
+            logger.info(
+                "KYT screening limit reached for %s; tx %s of %s waits",
+                record.beneficiary,
+                tx["tx_hash"],
+                record.deposit_id_hex,
+            )
+            return None
         try:
             verdict = await kyt.screen(
                 record.chain_id,
@@ -915,6 +929,29 @@ class SweepEngine:
             record.deposit_id_hex,
         )
         return verdict
+
+    def _take_screening_slot(self, beneficiary: str) -> bool:
+        """Count a KYT screening for ``beneficiary``, unless it has used up the hourly limit.
+
+        Per beneficiary, not per address: a user can open any number of deposit addresses.
+        Nothing awaits between the read and the write, so two screenings can't both take the
+        last slot.
+        """
+        path = self._state_dir / "kyt_screenings.json"
+        now = time.time()
+        screenings = {
+            user: recent
+            for user, times in (json.loads(path.read_text()) if path.exists() else {}).items()
+            if (recent := [t for t in times if t > now - KYT_SCREENING_WINDOW_SECONDS])
+        }
+        user = Web3.to_checksum_address(beneficiary)
+        if len(screenings.get(user, [])) >= load_settings().kyt_max_screenings_per_hour:
+            return False
+        screenings[user] = screenings.get(user, []) + [now]
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(screenings))
+        os.replace(str(tmp), str(path))
+        return True
 
     async def _is_mined(self, record: SweepRecord) -> bool:
         """Whether the record's sweep tx is on-chain, so finishing it needs no address lock.

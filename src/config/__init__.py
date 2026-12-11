@@ -315,6 +315,7 @@ def load_settings(refresh: bool = False) -> Settings:
             gas_prices_wei=_build_gas_prices(),
             token_infos=_build_token_infos(),
             limit_exempt_accounts=_build_limit_exempt_accounts(),
+            kyt_max_screenings_per_hour=_get_int("KYT_MAX_SCREENINGS_PER_HOUR"),
             withdrawal_poll_interval=_get_int("WITHDRAWAL_POLL_INTERVAL"),
             withdrawal_resolution_timeout=_get_int("WITHDRAWAL_RESOLUTION_TIMEOUT"),
             min_withdrawal_gas_balance=_get_int("MIN_WITHDRAWAL_GAS_BALANCE"),
