@@ -1308,10 +1308,10 @@ async def test_credited_transfers_are_never_claimed_again(engine, mock_accountin
     # from the record. Not for another beneficiary.
     for claimed in (first, second.record):
         tx_hash = claimed.incoming_txes[0]["tx_hash"]
-        assert engine.get_deposit_id_by_tx_hash(tx_hash, first.beneficiary) == (
+        assert engine.get_deposit_ids_by_tx_hash(tx_hash, first.beneficiary) == [
             claimed.deposit_id_hex
-        )
-        assert engine.get_deposit_id_by_tx_hash(tx_hash, "0x" + "ee" * 20) is None
+        ]
+        assert engine.get_deposit_ids_by_tx_hash(tx_hash, "0x" + "ee" * 20) == []
 
 
 @pytest.mark.asyncio

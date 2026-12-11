@@ -527,7 +527,7 @@ async def get_deposit_status(
     deposit_id: str,
     beneficiary: str = Depends(_require_caller),
 ) -> DepositCheckResponse:
-    """Poll deposit status by deposit_id, or by the hash of an incoming tx in the deposit.
+    """Poll deposit status by deposit_id.
 
     Returns credited/pending/error based on sweep state.
     Falls through to on-chain check when no in-memory record exists.
@@ -541,6 +541,15 @@ async def get_deposit_status(
     if status is None:
         raise HTTPException(status_code=404, detail=f"No deposit found for key {key}")
     return DepositCheckResponse(**status)
+
+
+@router.get("/deposits/by-tx/{tx_hash}", response_model=list[str])
+async def get_deposit_ids_by_tx(
+    tx_hash: str,
+    beneficiary: str = Depends(_require_caller),
+) -> list[str]:
+    """deposit_ids of the caller's deposits with this incoming tx, for a client that lost them."""
+    return get_deposit_processor().get_deposit_ids_by_tx_hash(_normalise_hex(tx_hash), beneficiary)
 
 
 @router.post("/onramp/intent", response_model=OnRampRecord)

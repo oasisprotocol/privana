@@ -228,17 +228,11 @@ class DepositProcessor:
 
         return self._deposit_response("pending", record)
 
-    async def get_status(self, key: str, beneficiary: str) -> Dict | None:
-        """Status of a deposit by its deposit_id, or by the hash of one of its incoming txes."""
-        status = await self._status_by_deposit_id(key, beneficiary)
-        if status is not None:
-            return status
-        deposit_id_hex = self._sweep.get_deposit_id_by_tx_hash(key, beneficiary)
-        if deposit_id_hex is None:
-            return None
-        return await self._status_by_deposit_id(deposit_id_hex, beneficiary)
+    def get_deposit_ids_by_tx_hash(self, tx_hash: str, beneficiary: str) -> list[str]:
+        """deposit_ids of the beneficiary's deposits with this incoming tx."""
+        return self._sweep.get_deposit_ids_by_tx_hash(tx_hash, beneficiary)
 
-    async def _status_by_deposit_id(self, deposit_id_hex: str, beneficiary: str) -> Dict | None:
+    async def get_status(self, deposit_id_hex: str, beneficiary: str) -> Dict | None:
         """The local sweep record's status, else the on-chain credit."""
         status = self.get_deposit_status(deposit_id_hex, beneficiary)
         if status is not None:

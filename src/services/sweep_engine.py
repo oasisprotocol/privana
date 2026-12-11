@@ -500,23 +500,25 @@ class SweepEngine:
                 return entry
         return None
 
-    def get_deposit_id_by_tx_hash(self, tx_hash: str, beneficiary: str) -> Optional[str]:
-        """deposit_id of the beneficiary's in-flight or credited deposit with this incoming tx."""
+    def get_deposit_ids_by_tx_hash(self, tx_hash: str, beneficiary: str) -> list[str]:
+        """deposit_ids of the beneficiary's in-flight and credited deposits with this incoming
+        tx: one tx can fund several of them."""
         tx_hash = tx_hash.lower()
         beneficiary = beneficiary.lower()
-        for record in self._records():
-            if record.beneficiary.lower() == beneficiary and any(
-                t["tx_hash"].lower() == tx_hash for t in record.incoming_txes
-            ):
-                return record.deposit_id_hex
+        deposit_ids = [
+            record.deposit_id_hex
+            for record in self._records()
+            if record.beneficiary.lower() == beneficiary
+            and any(t["tx_hash"].lower() == tx_hash for t in record.incoming_txes)
+        ]
         for path in self._state_dir.glob("scan_*.json"):
             credited = json.loads(path.read_text()).get("deposits", {})
             for deposit_id_hex, entry in credited.items():
                 if entry["beneficiary"].lower() == beneficiary and any(
                     t["tx_hash"].lower() == tx_hash for t in entry["incoming_txes"]
                 ):
-                    return deposit_id_hex
-        return None
+                    deposit_ids.append(deposit_id_hex)
+        return deposit_ids
 
     async def _get_balance(
         self, w3: AsyncWeb3, token_address: Optional[str], holder: str, block="latest"

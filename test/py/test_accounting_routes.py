@@ -505,8 +505,39 @@ def test_deposit_status_credited_on_chain(monkeypatch, tmp_path) -> None:
     assert body["deposit_id"] == DEPOSIT_ID_HEX
     assert body["incoming_txes"] == [{**incoming_tx, "amount": "50000000"}]
 
+
+def test_deposit_ids_by_tx_lists_every_deposit_the_tx_funded(monkeypatch, tmp_path) -> None:
+    """One tx funds two deposit addresses of the caller: both deposit ids, and status takes a
+    deposit id only."""
+    engine = _status_processor(monkeypatch, tmp_path, lambda _deposit_id: False)
+    incoming_tx = {
+        "tx_hash": "0x" + "ab" * 32,
+        "from_address": "0x" + "cd" * 20,
+        "amount": 50000000,
+        "block": 7,
+    }
+    deposit_ids = [DEPOSIT_ID_HEX, "0x" + "02" * 32]
+    for deposit_address, deposit_id_hex in zip(("0x" + "aa" * 20, "0x" + "bb" * 20), deposit_ids):
+        credited = SweepRecord(
+            deposit_address=deposit_address,
+            chain_id=84532,
+            state=SweepState.SWEEP_PREPARED,
+            beneficiary=BENEFICIARY,
+            chain_type="evm",
+            version=0,
+            token_id_hex=TOKEN_ID_HEX,
+            deposit_id_hex=deposit_id_hex,
+            incoming_txes=[incoming_tx],
+        )
+        engine._save_scanned_block(TOKEN_ID_HEX, deposit_address, 7, credited=credited)
+
+    client = _make_authed_client(monkeypatch)
+    response = client.get(f"/v1/accounting/deposits/by-tx/{incoming_tx['tx_hash']}")
+
+    assert response.status_code == 200
+    assert sorted(response.json()) == sorted(deposit_ids)
     response = client.get(f"/v1/accounting/deposits/status/{incoming_tx['tx_hash']}")
-    assert response.json()["deposit_id"] == DEPOSIT_ID_HEX
+    assert response.status_code == 404
 
 
 def test_deposit_status_pending_in_memory(monkeypatch) -> None:
