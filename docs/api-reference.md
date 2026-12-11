@@ -151,7 +151,7 @@ has something to claim; an address runs its sweeps one after another. Poll
 `GET /deposits/status/{deposit_id}` for each returned id. A credited deposit keeps its
 `incoming_txes` in the response while the ROFL's storage has them; otherwise the list is empty.
 Each incoming tx gets a KYT verdict (`kyt`: null until it is sent to KYT, `pending` until KYT
-answers) before anything is swept. A beneficiary's deposits send at most
+answers) before anything is swept; txes from one sender share one check. A beneficiary's deposits send at most
 `KYT_MAX_SCREENINGS_PER_HOUR` txes to KYT per hour; the rest wait. Txes from our onramp
 providers' wallets are `clean` without asking KYT, and txes from a sender KYT flagged before are
 `flagged` without asking, on any deposit address of that chain.

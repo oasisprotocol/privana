@@ -853,11 +853,11 @@ class SweepEngine:
     async def _screen(self, record: SweepRecord) -> bool:
         """Get a KYT verdict for each incoming tx; True once all clean ones can be swept.
 
-        The txes without a verdict are asked about at once and the record is saved after, so a
-        restart never asks again about a tx that has one. A tx KYT has not answered for yet is
-        saved as pending, so asking again doesn't count against the hourly limit. Once all have
-        one, the amount becomes the sum of the clean txes. With nothing to sweep, the deposit ends
-        here: the scan file keeps its txes and moves past them, and the record is deleted.
+        The txes without a verdict are asked about at once, one per sender, and the record is saved
+        after, so a restart never asks again about a tx that has one. A tx KYT has not answered for
+        yet is saved as pending, so asking again doesn't count against the hourly limit. Once all
+        have one, the amount becomes the sum of the clean txes. With nothing to sweep, the deposit
+        ends here: the scan file keeps its txes and moves past them, and the record is deleted.
         """
         if not record.incoming_txes:
             # Claimed before the txes were saved on the record: claim them again to screen them.
@@ -868,10 +868,18 @@ class SweepEngine:
             return False
         unscreened = [t for t in record.incoming_txes if t.get("kyt") in (None, KytVerdict.PENDING)]
         if unscreened:
-            verdicts = await asyncio.gather(*(self._screen_tx(record, t) for t in unscreened))
-            for tx, verdict in zip(unscreened, verdicts):
+            # One screening per sender, of its largest tx; its verdict holds for all of them.
+            by_sender: dict[str, list[dict]] = {}
+            for tx in unscreened:
+                by_sender.setdefault(tx["from_address"].lower(), []).append(tx)
+            groups = list(by_sender.values())
+            verdicts = await asyncio.gather(
+                *(self._screen_tx(record, max(g, key=lambda t: t["amount"])) for g in groups)
+            )
+            for group, verdict in zip(groups, verdicts):
                 if verdict is not None:
-                    tx["kyt"] = verdict.value
+                    for tx in group:
+                        tx["kyt"] = verdict.value
             self._save_record(record)
             if any(v in (None, KytVerdict.PENDING) for v in verdicts):
                 return False

@@ -45,6 +45,7 @@ from src.services.sweep_engine import (
 )
 
 L2_FEE_PATCH = "src.services.sweep_engine.estimate_l1_data_fee"
+OTHER_SENDER = "0x" + "ee" * 20  # a depositor other than the fake chain's default one
 
 
 @pytest.fixture(autouse=True)
@@ -1403,7 +1404,7 @@ async def test_a_withdrawn_deposit_is_not_claimed_against_funds_held_at_the_addr
 async def test_only_clean_txes_are_swept_and_held_ones_are_never_claimed_again(
     engine, mock_accounting, chain, kyt_provider
 ):
-    chain.deposit(5 * 10**6, native=False, block=2)
+    chain.deposit(5 * 10**6, native=False, block=2, sender=OTHER_SENDER)
     kyt_provider.verdicts[_tx_hash(3)] = KytVerdict.FLAGGED
 
     claim = await _claim(engine, "erc20")
@@ -1471,7 +1472,7 @@ async def test_a_tx_without_a_verdict_holds_the_sweep_until_a_later_pass(
 ):
     """The provider may answer after minutes or be down: nothing is funded meanwhile, no error
     is saved, and each pass asks only about the txes still without a verdict."""
-    chain.deposit(5 * 10**6, native=False, block=2)
+    chain.deposit(5 * 10**6, native=False, block=2, sender=OTHER_SENDER)
     kyt_provider.verdicts[_tx_hash(3)] = KytVerdict.PENDING
     claim = await _claim(engine, "erc20")
 
@@ -1499,7 +1500,7 @@ async def test_a_beneficiary_sends_at_most_the_hourly_limit_of_txes_to_kyt(
     """Over the limit a tx waits for a later hour. A tx KYT has not answered for yet is asked
     again without counting a second time."""
     _settings.kyt_max_screenings_per_hour = 1
-    chain.deposit(5 * 10**6, native=False, block=2)
+    chain.deposit(5 * 10**6, native=False, block=2, sender=OTHER_SENDER)
     kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.PENDING
     claim = await _claim(engine, "erc20")
 
@@ -1525,7 +1526,7 @@ async def test_a_tx_from_a_trusted_sender_is_clean_without_asking_kyt_or_a_slot(
 ):
     _settings.kyt_trusted_senders = {84532: (Web3.to_checksum_address(DEPOSITOR),)}
     _settings.kyt_max_screenings_per_hour = 1
-    chain.deposit(5 * 10**6, native=False, block=2, sender="0x" + "ee" * 20)
+    chain.deposit(5 * 10**6, native=False, block=2, sender=OTHER_SENDER)
     claim = await _claim(engine, "erc20")
 
     await _sweep_until_credited(engine, chain, claim.record)
@@ -1554,6 +1555,19 @@ async def test_a_flagged_sender_is_flagged_again_without_asking_even_after_a_cra
     mock_accounting.generate_gas_funding_tx.assert_not_called()
     entry = engine.get_finished_deposit(claim.record.deposit_id_hex, claim.record.beneficiary)
     assert [t["kyt"] for t in entry["incoming_txes"]] == ["flagged"]
+
+
+@pytest.mark.asyncio
+async def test_txes_from_one_sender_are_screened_once_by_their_largest(
+    engine, mock_accounting, chain, kyt_provider
+):
+    chain.deposit(2000 * 10**6, native=False, block=2)
+    claim = await _claim(engine, "erc20")
+
+    await _sweep_until_credited(engine, chain, claim.record)
+
+    assert kyt_provider.asked == [_tx_hash(3)]
+    assert _credits(mock_accounting) == [(_id_bytes(claim.record), 3000 * 10**6)]
 
 
 @pytest.mark.asyncio
@@ -1587,7 +1601,7 @@ async def test_each_tx_must_meet_the_minimum_to_be_claimed(
     _settings.token_infos[ERC20_TOKEN]["min_deposit"] = 10 * 10**6
     if exempt:
         _settings.limit_exempt_accounts = (Web3.to_checksum_address("0x" + "bb" * 20),)
-    chain.deposit(10**6, native=False, block=2, sender="0x" + "ee" * 20)
+    chain.deposit(10**6, native=False, block=2, sender=OTHER_SENDER)
     claim = await _claim(engine, "erc20")
 
     await _sweep_until_credited(engine, chain, claim.record)
