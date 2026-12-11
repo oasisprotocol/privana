@@ -150,7 +150,8 @@ has something to claim; an address runs its sweeps one after another. Poll
 `incoming_txes` in the response while the ROFL's storage has them; otherwise the list is empty.
 Each incoming tx gets a KYT verdict (`kyt`, null until there is one) before anything is swept.
 Only `clean` ones are swept and credited; `flagged` and `review` ones stay at the deposit
-address for an emergency withdraw. A deposit whose txes were all held ends as `held`.
+address for an emergency withdraw. A deposit whose clean txes add up to nothing or to less than
+the minimum deposit ends as `held`, with all of its funds left at the address.
 The `{deposit_id}` can also be the hash of an incoming tx of the deposit, in flight or credited,
 for a client that lost the deposit id.
 

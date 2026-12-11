@@ -697,6 +697,10 @@ def _engine_on_a_chain(state_dir, monkeypatch):
         accounting_service=accounting, chain_rpc_urls={84532: "https://fake"}, state_dir=state_dir
     )
     monkeypatch.setattr(sweep_engine_module, "estimate_l1_data_fee", AsyncMock(return_value=0))
+    settings = SimpleNamespace(
+        limit_exempt_accounts=(), token_infos={"0x" + "11" * 32: {"min_deposit": 0}}
+    )
+    monkeypatch.setattr(sweep_engine_module, "load_settings", lambda: settings)
     chain = attach_chain(engine, accounting, monkeypatch, auto_mine=True)
     return engine, accounting, chain
 

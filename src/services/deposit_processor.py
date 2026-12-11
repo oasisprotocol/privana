@@ -253,7 +253,7 @@ class DepositProcessor:
         if await self._accounting.is_deposit_processed(deposit_id):
             status = {"status": "credited", "deposit_id": deposit_id_hex}
         elif finished is not None:
-            status = {"status": "held", "deposit_id": deposit_id_hex}  # every tx held by KYT
+            status = {"status": "held", "deposit_id": deposit_id_hex}  # nothing swept after KYT
         else:
             return None
         if finished is not None:

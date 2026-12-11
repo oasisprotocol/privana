@@ -173,6 +173,21 @@ def _transfer_query(
     }
 
 
+def _below_minimum(
+    token_id_hex: str, token_address: Optional[str], chain_id: int, beneficiary: str, amount: int
+) -> bool:
+    """Whether ``amount`` is too small to sweep: zero, below the token's minimum deposit
+    unless the beneficiary is exempt, or native dust."""
+    settings = load_settings()
+    is_exempt = Web3.to_checksum_address(beneficiary) in settings.limit_exempt_accounts
+    return (
+        amount == 0
+        or (not is_exempt and amount < settings.token_infos[token_id_hex]["min_deposit"])
+        # Avoid infinite deposits of dust for undefined minimums and exempt accounts.
+        or (token_address is None and amount <= GAS_FUNDING_AMOUNT_WEI[chain_id])
+    )
+
+
 class BalanceClaimStatus(str, Enum):
     """Outcome of claim_balance().
 
@@ -715,17 +730,7 @@ class SweepEngine:
             )
             return BalanceClaim(BalanceClaimStatus.NONE)
 
-        settings = load_settings()
-        is_exempt = Web3.to_checksum_address(beneficiary) in settings.limit_exempt_accounts
-        min_amount = settings.token_infos[token_id_hex]["min_deposit"]
-        if (
-            total == 0
-            or (not is_exempt and total < min_amount)
-            or (
-                # Avoid infinite deposits of dust for undefined minimums and exempt accounts.
-                token_address is None and total <= GAS_FUNDING_AMOUNT_WEI[chain_id]
-            )
-        ):
+        if _below_minimum(token_id_hex, token_address, chain_id, beneficiary, total):
             return BalanceClaim(BalanceClaimStatus.NONE, amount=total)
 
         record = SweepRecord(
@@ -860,10 +865,14 @@ class SweepEngine:
                 return False
 
         amount = sum(t["amount"] for t in record.incoming_txes if t["kyt"] == KytVerdict.CLEAN)
-        if amount == 0 or (
-            record.token_address is None and amount <= GAS_FUNDING_AMOUNT_WEI[record.chain_id]
+        if _below_minimum(
+            record.token_id_hex, record.token_address, record.chain_id, record.beneficiary, amount
         ):
-            logger.info("Nothing left to sweep after KYT for %s", record.deposit_id_hex)
+            logger.info(
+                "Clean amount %d of %s is below the minimum; nothing swept",
+                amount,
+                record.deposit_id_hex,
+            )
             self._save_scanned_block(
                 record.token_id_hex,
                 record.deposit_address,
