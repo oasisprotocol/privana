@@ -518,8 +518,10 @@ def test_deposit_ids_by_tx_lists_every_deposit_of_the_caller_the_tx_funded(
     monkeypatch, tmp_path, funded
 ) -> None:
     """One tx funds two deposits of the caller and one of another user: the caller gets both
-    of theirs only, and status takes a deposit id only."""
-    engine = _status_processor(monkeypatch, tmp_path, lambda _deposit_id: False)
+    of theirs once each, even when a credited one's record is still on disk, and status takes
+    a deposit id only."""
+    credited_ids = {bytes([n]) * 32 for n in (1, 2, 3)}
+    engine = _status_processor(monkeypatch, tmp_path, lambda deposit_id: deposit_id in credited_ids)
     incoming_tx = {
         "tx_hash": "0x" + "ab" * 32,
         "from_address": "0x" + "cd" * 20,
@@ -543,6 +545,8 @@ def test_deposit_ids_by_tx_lists_every_deposit_of_the_caller_the_tx_funded(
             incoming_txes=[incoming_tx],
         )
         engine._save_scanned_block(token_id_hex, deposit_address, 7, credited=credited)
+        if deposit_id_hex == "0x" + "01" * 32:
+            engine._save_record(credited)  # a credit that stopped before deleting its record
 
     client = _make_authed_client(monkeypatch)
     response = client.get(f"/v1/accounting/deposits/by-tx/{incoming_tx['tx_hash']}")

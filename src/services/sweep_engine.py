@@ -518,7 +518,8 @@ class SweepEngine:
                     t["tx_hash"].lower() == tx_hash for t in entry["incoming_txes"]
                 ):
                     deposit_ids.append(deposit_id_hex)
-        return deposit_ids
+        # A credit saves the scan entry before it deletes the record: both can be on disk.
+        return list(dict.fromkeys(deposit_ids))
 
     async def _get_balance(
         self, w3: AsyncWeb3, token_address: Optional[str], holder: str, block="latest"
