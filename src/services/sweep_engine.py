@@ -208,7 +208,7 @@ class BalanceClaimStatus(str, Enum):
 class BalanceClaim:
     """Result of claim_balance().
 
-    ``amount`` is the sum of the transfers seen, for the response.
+    ``amount`` is the sum of the claimed transfers, or of all seen when none is claimed.
     """
 
     status: BalanceClaimStatus
@@ -659,8 +659,8 @@ class SweepEngine:
     ) -> BalanceClaim:
         """Schedule a sweep of the transfers of one asset to a deposit address.
 
-        Only transfers ``finality_depth`` blocks deep are claimed, so a reorg can't drop one
-        after it was saved, and each comes once: the scan file starts the next claim after
+        Only transfers ``finality_depth`` blocks deep and at or above the minimum deposit are
+        claimed, so a reorg can't drop one after it was saved, and each comes once: the scan file starts the next claim after
         the last credited sweep.
         """
         in_flight = self.get_record(token_id_hex, deposit_address)
@@ -733,8 +733,16 @@ class SweepEngine:
             )
             return BalanceClaim(BalanceClaimStatus.NONE)
 
-        if _below_minimum(token_id_hex, token_address, chain_id, beneficiary, total):
+        # Each transfer must meet the minimum on its own: smaller ones are never claimed or
+        # screened, and stay at the address for an emergency withdraw.
+        incoming_txes = [
+            t
+            for t in incoming_txes
+            if not _below_minimum(token_id_hex, token_address, chain_id, beneficiary, t["amount"])
+        ]
+        if not incoming_txes:
             return BalanceClaim(BalanceClaimStatus.NONE, amount=total)
+        amount = sum(t["amount"] for t in incoming_txes)
 
         record = SweepRecord(
             deposit_address=deposit_address,
@@ -743,7 +751,7 @@ class SweepEngine:
             beneficiary=beneficiary,
             chain_type=chain_type,
             version=version,
-            amount=total,
+            amount=amount,
             token_id_hex=token_id_hex,
             token_address=token_address,
             deposit_id_hex=_to_hex(os.urandom(32)),
@@ -751,7 +759,7 @@ class SweepEngine:
             scanned_to_block=to_block,
         )
         self._save_record(record)
-        return BalanceClaim(BalanceClaimStatus.STARTED, record, amount=total)
+        return BalanceClaim(BalanceClaimStatus.STARTED, record, amount=amount)
 
     async def sweep(self, deposit_id: bytes) -> None:
         """Drive a deposit from its saved state to the credit.
@@ -869,14 +877,8 @@ class SweepEngine:
                 return False
 
         amount = sum(t["amount"] for t in record.incoming_txes if t["kyt"] == KytVerdict.CLEAN)
-        if _below_minimum(
-            record.token_id_hex, record.token_address, record.chain_id, record.beneficiary, amount
-        ):
-            logger.info(
-                "Clean amount %d of %s is below the minimum; nothing swept",
-                amount,
-                record.deposit_id_hex,
-            )
+        if amount == 0:
+            logger.info("No clean tx in %s; nothing swept", record.deposit_id_hex)
             self._save_scanned_block(
                 record.token_id_hex,
                 record.deposit_address,

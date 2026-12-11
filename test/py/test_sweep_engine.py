@@ -1579,24 +1579,21 @@ async def test_with_every_tx_held_nothing_is_funded_and_a_later_deposit_is_claim
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exempt", [False, True], ids=["below the minimum", "exempt"])
-async def test_the_minimum_deposit_applies_to_the_clean_amount(
+async def test_each_tx_must_meet_the_minimum_to_be_claimed(
     engine, mock_accounting, chain, kyt_provider, _settings, exempt
 ):
-    """A flagged tx can lift a claim over the minimum; only the clean amount is swept, so
-    that one must meet it too."""
+    """A tx below the minimum is never claimed or sent to KYT, even next to a bigger one: it
+    stays at the address for an emergency withdraw."""
     _settings.token_infos[ERC20_TOKEN]["min_deposit"] = 10 * 10**6
     if exempt:
         _settings.limit_exempt_accounts = (Web3.to_checksum_address("0x" + "bb" * 20),)
-    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.FLAGGED
     chain.deposit(10**6, native=False, block=2, sender="0x" + "ee" * 20)
     claim = await _claim(engine, "erc20")
 
-    if exempt:
-        await _sweep_until_credited(engine, chain, claim.record)
-        assert _credits(mock_accounting) == [(_id_bytes(claim.record), 10**6)]
-    else:
-        await engine.sweep(_id_bytes(claim.record))
-        mock_accounting.generate_gas_funding_tx.assert_not_called()
-        assert engine.get_record_by_deposit_id(claim.record.deposit_id_hex) is None
-        entry = engine.get_finished_deposit(claim.record.deposit_id_hex, claim.record.beneficiary)
-        assert [t["kyt"] for t in entry["incoming_txes"]] == ["flagged", "clean"]
+    await _sweep_until_credited(engine, chain, claim.record)
+
+    claimed = [_tx_hash(2), _tx_hash(3)] if exempt else [_tx_hash(2)]
+    assert [t["tx_hash"] for t in claim.record.incoming_txes] == claimed
+    assert kyt_provider.asked == claimed
+    amount = 1001 * 10**6 if exempt else 1000 * 10**6
+    assert _credits(mock_accounting) == [(_id_bytes(claim.record), amount)]

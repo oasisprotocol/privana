@@ -141,8 +141,10 @@ The response is a list of the in-flight deposits, each with `status="pending"`, 
 
 - `202`: the list is not empty — a sweep was started, or the one already in flight is
   reported (repeated claims never start a second sweep).
-- `200` with `[]`: nothing in flight — no new final transfers, less than the chain's minimum
-  deposit, or another sweep holds the address right now (check again shortly).
+- `200` with `[]`: nothing in flight — no new final transfer of at least the minimum deposit,
+  or another sweep holds the address right now (check again shortly). A transfer below the
+  minimum is never claimed, even next to bigger ones: it stays at the address for an emergency
+  withdraw.
 
 A check without `token_id` reads all balances and starts one sweep per asset that
 has something to claim; an address runs its sweeps one after another. Poll
@@ -154,8 +156,8 @@ answers) before anything is swept. A beneficiary's deposits send at most
 providers' wallets are `clean` without asking KYT, and txes from a sender KYT flagged before are
 `flagged` without asking, on any deposit address of that chain.
 Only `clean` ones are swept and credited; `flagged` and `review` ones stay at the deposit
-address for an emergency withdraw. A deposit whose clean txes add up to nothing or to less than
-the minimum deposit ends as `held`, with all of its funds left at the address.
+address for an emergency withdraw. A deposit without a clean tx ends as `held`, with all of its
+funds left at the address.
 The `{deposit_id}` can also be the hash of an incoming tx of the deposit, in flight or credited,
 for a client that lost the deposit id.
 
