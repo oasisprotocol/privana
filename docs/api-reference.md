@@ -142,8 +142,10 @@ The response is a list of the in-flight deposits, each with `status="pending"`, 
 
 - `202`: the list is not empty — a sweep was started, or the one already in flight is
   reported (repeated claims never start a second sweep).
-- `200` with `[]`: nothing in flight — no new final transfers, less than the chain's minimum
-  deposit, or another sweep holds the address right now (check again shortly).
+- `200` with `[]`: nothing in flight — no new final transfer of at least the minimum deposit,
+  or another sweep holds the address right now (check again shortly). A transfer below the
+  minimum is never claimed, even next to bigger ones: it stays at the address for an emergency
+  withdraw.
 
 A check without `token_id` reads all balances and starts one sweep per asset that
 has something to claim; an address runs its sweeps one after another. Poll
@@ -151,6 +153,12 @@ has something to claim; an address runs its sweeps one after another. Poll
 `incoming_txes` in the response while the ROFL's storage has them; otherwise the list is empty.
 A client can get deposit id at later time from `GET /deposits/by-tx/{tx_hash}`: the ids of the
 caller's deposits, in flight or credited, provided incoming tx (one tx can trigger several deposits).
+Each incoming tx gets a KYT verdict (`kyt`: null until it is sent to KYT, `pending` until KYT
+decides) before anything is swept. As soon as one is `clean`, the clean ones are swept; a
+`pending` one then moves to the next deposit. While none is `clean`, later transfers join the
+waiting deposit.
+Only `clean` ones are swept and credited; `flagged` and `review` ones stay at the deposit
+address for an emergency withdraw. A deposit whose txes were all held ends as `held`.
 
 Native sweeps are paid for by the operator: gas is funded to the deposit address for each claim,
 and whatever it leaves behind stays at the address and is never credited.

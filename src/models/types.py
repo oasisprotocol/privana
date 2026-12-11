@@ -42,6 +42,9 @@ class Settings:
     auth_token_rate_limit: int
     trust_x_forwarded_for: bool
 
+    # The KYT service that screens deposit transfers, and the key privana calls it with.
+    kyt_api_url: str
+    kyt_api_key: str
     moonpay_api_key: str
     moonpay_secret_key: str
     onramp_provider: str | None

@@ -471,19 +471,25 @@ def _status_processor(monkeypatch, tmp_path, is_deposit_processed) -> SweepEngin
     return engine
 
 
-def test_deposit_status_credited_on_chain(monkeypatch, tmp_path) -> None:
-    """With no local record and the deposit credited on-chain, return credited with the incoming
-    txes and credit tx this ROFL kept."""
+@pytest.mark.parametrize("credited_on_chain, status", [(True, "credited"), (False, "held")])
+def test_deposit_status_of_a_finished_deposit(
+    monkeypatch, tmp_path, credited_on_chain, status
+) -> None:
+    """With no local record, a deposit credited on-chain is credited and one this ROFL kept
+    without a credit is held by KYT, both with the incoming txes and their verdicts."""
     engine = _status_processor(
-        monkeypatch, tmp_path, lambda deposit_id: deposit_id == bytes.fromhex(DEPOSIT_ID_HEX[2:])
+        monkeypatch,
+        tmp_path,
+        lambda deposit_id: credited_on_chain and deposit_id == bytes.fromhex(DEPOSIT_ID_HEX[2:]),
     )
     incoming_tx = {
         "tx_hash": "0x" + "ab" * 32,
         "from_address": "0x" + "cd" * 20,
         "amount": 50000000,
         "block": 7,
+        "kyt": "flagged",
     }
-    credited = SweepRecord(
+    finished = SweepRecord(
         deposit_address="0x" + "aa" * 20,
         chain_id=84532,
         state=SweepState.SWEEP_PREPARED,
@@ -494,14 +500,14 @@ def test_deposit_status_credited_on_chain(monkeypatch, tmp_path) -> None:
         deposit_id_hex=DEPOSIT_ID_HEX,
         incoming_txes=[incoming_tx],
     )
-    engine._save_scanned_block(TOKEN_ID_HEX, credited.deposit_address, 7, credited=credited)
+    engine._save_scanned_block(TOKEN_ID_HEX, finished.deposit_address, 7, finished=finished)
 
     client = _make_authed_client(monkeypatch)
     response = client.get(f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}")
 
     assert response.status_code == 200
     body = response.json()
-    assert body["status"] == "credited"
+    assert body["status"] == status
     assert body["deposit_id"] == DEPOSIT_ID_HEX
     assert body["incoming_txes"] == [{**incoming_tx, "amount": "50000000"}]
 
@@ -520,7 +526,7 @@ def test_deposit_status_hides_another_users_credit(monkeypatch, tmp_path) -> Non
         deposit_id_hex=DEPOSIT_ID_HEX,
         incoming_txes=[],
     )
-    engine._save_scanned_block(TOKEN_ID_HEX, credited.deposit_address, 7, credited=credited)
+    engine._save_scanned_block(TOKEN_ID_HEX, credited.deposit_address, 7, finished=credited)
 
     client = _make_authed_client(monkeypatch)
     assert client.get(f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}").status_code == 404
@@ -565,7 +571,7 @@ def test_deposit_ids_by_tx_lists_every_deposit_of_the_caller_the_tx_funded(
             deposit_id_hex=deposit_id_hex,
             incoming_txes=[incoming_tx],
         )
-        engine._save_scanned_block(token_id_hex, deposit_address, 7, credited=credited)
+        engine._save_scanned_block(token_id_hex, deposit_address, 7, finished=credited)
         if deposit_id_hex == "0x" + "01" * 32:
             engine._save_record(credited)  # a credit that stopped before deleting its record
 
