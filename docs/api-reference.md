@@ -149,8 +149,8 @@ A check without `token_id` reads all balances and starts one sweep per asset tha
 has something to claim; an address runs its sweeps one after another. Poll
 `GET /deposits/status/{deposit_id}` for each returned id. A credited deposit keeps its
 `incoming_txes` in the response while the ROFL's storage has them; otherwise the list is empty.
-A client that lost a deposit id gets it from `GET /deposits/by-tx/{tx_hash}`: the ids of the
-caller's deposits, in flight or credited, with that incoming tx (one tx can fund several).
+A client can get deposit id at later time from `GET /deposits/by-tx/{tx_hash}`: the ids of the
+caller's deposits, in flight or credited, provided incoming tx (one tx can trigger several deposits).
 
 Native sweeps are paid for by the operator: gas is funded to the deposit address for each claim,
 and whatever it leaves behind stays at the address and is never credited.
