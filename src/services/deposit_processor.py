@@ -242,16 +242,18 @@ class DepositProcessor:
                     status = {**status, "finality": progress._asdict()}
             return status
 
+        # deposit ids are public in the credit event, so only the beneficiary's own credit counts
+        credited = self._sweep.get_credited_deposit(deposit_id_hex, beneficiary)
+        if credited is None:
+            return None
         deposit_id = bytes.fromhex(deposit_id_hex.removeprefix("0x"))
         if not await self._accounting.is_deposit_processed(deposit_id):
             return None
-        status = {"status": "credited", "deposit_id": deposit_id_hex}
-        credited = self._sweep.get_credited_deposit(deposit_id_hex, beneficiary)
-        if credited is not None:
-            status["incoming_txes"] = [
-                {**t, "amount": str(t["amount"])} for t in credited["incoming_txes"]
-            ]
-        return status
+        return {
+            "status": "credited",
+            "deposit_id": deposit_id_hex,
+            "incoming_txes": [{**t, "amount": str(t["amount"])} for t in credited["incoming_txes"]],
+        }
 
     async def get_finality_progress(
         self, deposit_id_hex: str, beneficiary: str

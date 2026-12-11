@@ -506,6 +506,27 @@ def test_deposit_status_credited_on_chain(monkeypatch, tmp_path) -> None:
     assert body["incoming_txes"] == [{**incoming_tx, "amount": "50000000"}]
 
 
+def test_deposit_status_hides_another_users_credit(monkeypatch, tmp_path) -> None:
+    """Deposit ids are public in the credit event: another user's credited deposit is a 404."""
+    engine = _status_processor(monkeypatch, tmp_path, lambda deposit_id: True)
+    credited = SweepRecord(
+        deposit_address="0x" + "aa" * 20,
+        chain_id=84532,
+        state=SweepState.SWEEP_PREPARED,
+        beneficiary="0x" + "ee" * 20,
+        chain_type="evm",
+        version=0,
+        token_id_hex=TOKEN_ID_HEX,
+        deposit_id_hex=DEPOSIT_ID_HEX,
+        incoming_txes=[],
+    )
+    engine._save_scanned_block(TOKEN_ID_HEX, credited.deposit_address, 7, credited=credited)
+
+    client = _make_authed_client(monkeypatch)
+    assert client.get(f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}").status_code == 404
+    assert client.get(f"/v1/accounting/deposits/status/{'0x' + '07' * 32}").status_code == 404
+
+
 @pytest.mark.parametrize(
     "funded",
     [
