@@ -643,18 +643,25 @@ class DepositFinalityProgress(BaseModel):
 
 
 class DepositIncomingTx(BaseModel):
-    """A transfer to the deposit address that a sweep moves."""
+    """A transfer to the deposit address that a sweep claimed."""
 
     tx_hash: str
     from_address: str
     amount: str
     block: int
+    kyt: Literal["clean", "flagged", "review"] | None = Field(
+        default=None,
+        description=(
+            "KYT verdict, null until there is one. Only clean transactions are swept; the "
+            "others stay at the deposit address for an emergency withdraw."
+        ),
+    )
 
 
 class DepositCheckResponse(BaseModel):
     """Response for deposit check status."""
 
-    status: Literal["credited", "pending", "error", "none"]
+    status: Literal["credited", "held", "pending", "error", "none"]
     deposit_id: str | None = None
     amount: str | None = None
     token_id: str | None = None
@@ -662,8 +669,8 @@ class DepositCheckResponse(BaseModel):
     incoming_txes: list[DepositIncomingTx] = Field(
         default_factory=list,
         description=(
-            "Source chain transactions the sweep covered, adding up to amount. Stored inside "
-            "ROFL storage once the deposit was credited."
+            "Source chain transactions the deposit claimed; the clean ones add up to amount. "
+            "Stored inside ROFL storage once the deposit was credited or held."
         ),
     )
     finality: DepositFinalityProgress | None = Field(

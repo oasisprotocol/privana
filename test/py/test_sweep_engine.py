@@ -1242,9 +1242,9 @@ async def test_credited_transfers_are_never_claimed_again(engine, mock_accountin
     assert second.record.amount == 5 * 10**6
     # The record is gone, the scan file still maps the deposit to its incoming txes.
     assert engine.get_record_by_deposit_id(first.deposit_id_hex) is None
-    entry = engine.get_credited_deposit(first.deposit_id_hex, first.beneficiary)
+    entry = engine.get_finished_deposit(first.deposit_id_hex, first.beneficiary)
     assert entry["incoming_txes"] == [{**t, "kyt": "clean"} for t in first.incoming_txes]
-    assert engine.get_credited_deposit(first.deposit_id_hex, "0x" + "ee" * 20) is None
+    assert engine.get_finished_deposit(first.deposit_id_hex, "0x" + "ee" * 20) is None
     # Both deposits are found by an incoming tx hash: credited from the scan file, in flight
     # from the record. Not for another beneficiary.
     for claimed in (first, second.record):
@@ -1406,7 +1406,7 @@ async def test_only_clean_txes_are_swept_and_held_ones_are_never_claimed_again(
 
     assert _signed(mock_accounting, "erc20")["amount"] == 1000 * 10**6
     assert _credits(mock_accounting) == [(_id_bytes(claim.record), 1000 * 10**6)]
-    entry = engine.get_credited_deposit(claim.record.deposit_id_hex, claim.record.beneficiary)
+    entry = engine.get_finished_deposit(claim.record.deposit_id_hex, claim.record.beneficiary)
     assert [t["kyt"] for t in entry["incoming_txes"]] == ["clean", "flagged"]
     assert (await _claim(engine, "erc20")).status is BalanceClaimStatus.NONE
 
@@ -1499,7 +1499,7 @@ async def test_with_every_tx_held_nothing_is_funded_and_a_later_deposit_is_claim
     mock_accounting.generate_gas_funding_tx.assert_not_called()
     mock_accounting.credit_deposit.assert_not_called()
     assert engine.get_record_by_deposit_id(claim.record.deposit_id_hex) is None
-    entry = engine.get_credited_deposit(claim.record.deposit_id_hex, claim.record.beneficiary)
+    entry = engine.get_finished_deposit(claim.record.deposit_id_hex, claim.record.beneficiary)
     assert [t["kyt"] for t in entry["incoming_txes"]] == ["review"]
 
     chain.deposit(3 * 10**6, native=False, block=START_HEAD + 1)

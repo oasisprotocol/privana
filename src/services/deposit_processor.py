@@ -239,7 +239,7 @@ class DepositProcessor:
         return await self._status_by_deposit_id(deposit_id_hex, beneficiary)
 
     async def _status_by_deposit_id(self, deposit_id_hex: str, beneficiary: str) -> Dict | None:
-        """The local sweep record's status, else the on-chain credit."""
+        """The local sweep record's status, else the on-chain credit, else held by KYT."""
         status = self.get_deposit_status(deposit_id_hex, beneficiary)
         if status is not None:
             if status["status"] == "pending":
@@ -249,13 +249,16 @@ class DepositProcessor:
             return status
 
         deposit_id = bytes.fromhex(deposit_id_hex.removeprefix("0x"))
-        if not await self._accounting.is_deposit_processed(deposit_id):
+        finished = self._sweep.get_finished_deposit(deposit_id_hex, beneficiary)
+        if await self._accounting.is_deposit_processed(deposit_id):
+            status = {"status": "credited", "deposit_id": deposit_id_hex}
+        elif finished is not None:
+            status = {"status": "held", "deposit_id": deposit_id_hex}  # every tx held by KYT
+        else:
             return None
-        status = {"status": "credited", "deposit_id": deposit_id_hex}
-        credited = self._sweep.get_credited_deposit(deposit_id_hex, beneficiary)
-        if credited is not None:
+        if finished is not None:
             status["incoming_txes"] = [
-                {**t, "amount": str(t["amount"])} for t in credited["incoming_txes"]
+                {**t, "amount": str(t["amount"])} for t in finished["incoming_txes"]
             ]
         return status
 

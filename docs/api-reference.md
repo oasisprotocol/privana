@@ -148,6 +148,9 @@ A check without `token_id` reads all balances and starts one sweep per asset tha
 has something to claim; an address runs its sweeps one after another. Poll
 `GET /deposits/status/{deposit_id}` for each returned id. A credited deposit keeps its
 `incoming_txes` in the response while the ROFL's storage has them; otherwise the list is empty.
+Each incoming tx gets a KYT verdict (`kyt`, null until there is one) before anything is swept.
+Only `clean` ones are swept and credited; `flagged` and `review` ones stay at the deposit
+address for an emergency withdraw. A deposit whose txes were all held ends as `held`.
 The `{deposit_id}` can also be the hash of an incoming tx of the deposit, in flight or credited,
 for a client that lost the deposit id.
 
