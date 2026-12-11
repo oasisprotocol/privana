@@ -433,7 +433,8 @@
                 "enum": [
                   "clean",
                   "flagged",
-                  "review"
+                  "review",
+                  "pending"
                 ],
                 "type": "string"
               },
@@ -441,7 +442,7 @@
                 "type": "null"
               }
             ],
-            "description": "KYT verdict, null until there is one. Only clean transactions are swept; the others stay at the deposit address for an emergency withdraw.",
+            "description": "KYT verdict: null until the tx is sent to KYT, pending until KYT decides. Only clean transactions are swept; flagged and review ones stay at the deposit address for an emergency withdraw.",
             "title": "Kyt"
           },
           "tx_hash": {

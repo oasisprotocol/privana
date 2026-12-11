@@ -649,11 +649,12 @@ class DepositIncomingTx(BaseModel):
     from_address: str
     amount: str
     block: int
-    kyt: Literal["clean", "flagged", "review"] | None = Field(
+    kyt: Literal["clean", "flagged", "review", "pending"] | None = Field(
         default=None,
         description=(
-            "KYT verdict, null until there is one. Only clean transactions are swept; the "
-            "others stay at the deposit address for an emergency withdraw."
+            "KYT verdict: null until the tx is sent to KYT, pending until KYT decides. Only "
+            "clean transactions are swept; flagged and review ones stay at the deposit address "
+            "for an emergency withdraw."
         ),
     )
 
