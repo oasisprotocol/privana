@@ -24,6 +24,7 @@ from web3 import Web3
 
 import src.services.gas_tank as gas_tank
 import src.services.rpc_identity as rpc_identity
+from src.clients.kyt import KytVerdict
 from src.clients.rofl import TransactionRevertedError
 from src.config.chain_config import (
     GAS_FUNDING_AMOUNT_WEI,
@@ -86,8 +87,11 @@ def engine(state_dir, mock_accounting):
     )
 
 
-def _plan(engine, token_address=None, amount=10**6):
-    """Save the record claim_balance() leaves: a scheduled sweep of ``amount``."""
+def _plan(engine, token_address=None, amount=None):
+    """Save the record claim_balance() leaves: a scheduled sweep of ``amount``, by default
+    above the native dust limit."""
+    if amount is None:
+        amount = 10**6 if token_address else 10**17
     engine._save_record(
         SweepRecord(
             deposit_address="0x" + "aa" * 20,
@@ -100,6 +104,9 @@ def _plan(engine, token_address=None, amount=10**6):
             token_id_hex="0x" + "11" * 32,
             token_address=token_address,
             deposit_id_hex="0x" + "22" * 32,
+            incoming_txes=[
+                {"tx_hash": "0x" + "ee" * 32, "from_address": "0x" + "cc" * 20, "amount": amount}
+            ],
         )
     )
 
@@ -805,7 +812,7 @@ async def test_sweep_waiting_for_the_lock_skips_a_record_settled_meanwhile(engin
     lock = engine._get_address_lock("0x" + "aa" * 20, 84532)
     await lock.acquire()  # the live sweep
     stale_pass = asyncio.create_task(engine.sweep(b"\x22" * 32))
-    await asyncio.sleep(0)
+    await settle()
     engine.cleanup_record("0x" + "22" * 32)  # the live sweep settled and cleaned up
     lock.release()
     await stale_pass
@@ -1236,7 +1243,7 @@ async def test_credited_transfers_are_never_claimed_again(engine, mock_accountin
     # The record is gone, the scan file still maps the deposit to its incoming txes.
     assert engine.get_record_by_deposit_id(first.deposit_id_hex) is None
     entry = engine.get_credited_deposit(first.deposit_id_hex, first.beneficiary)
-    assert entry["incoming_txes"] == first.incoming_txes
+    assert entry["incoming_txes"] == [{**t, "kyt": "clean"} for t in first.incoming_txes]
     assert engine.get_credited_deposit(first.deposit_id_hex, "0x" + "ee" * 20) is None
     # Both deposits are found by an incoming tx hash: credited from the scan file, in flight
     # from the record. Not for another beneficiary.
@@ -1366,6 +1373,11 @@ async def test_one_tx_funding_an_address_twice_is_one_deposit_of_both_transfers(
     ]
 
 
+def _tx_hash(n: int) -> str:
+    """Hash of the fake chain's n-th logged transfer: 1 and 2 are the starting deposits."""
+    return "0x" + f"{n:064x}"
+
+
 async def _sweep_until_credited(engine, chain, record):
     task = asyncio.create_task(engine.sweep(_id_bytes(record)))
     await settle()
@@ -1397,6 +1409,23 @@ async def test_a_withdrawn_deposit_is_not_claimed_against_funds_held_at_the_addr
     _withdraw(chain, 50 * 10**6, chain.head + 2)
     await chain.advance(chain.head + 2 + FINALITY_DEPTH)
 
+    assert (await _claim(engine, "erc20")).status is BalanceClaimStatus.NONE
+
+
+@pytest.mark.asyncio
+async def test_only_clean_txes_are_swept_and_held_ones_are_never_claimed_again(
+    engine, mock_accounting, chain, kyt_provider
+):
+    chain.deposit(5 * 10**6, native=False, block=2)
+    kyt_provider.verdicts[_tx_hash(3)] = KytVerdict.FLAGGED
+
+    claim = await _claim(engine, "erc20")
+    await _sweep_until_credited(engine, chain, claim.record)
+
+    assert _signed(mock_accounting, "erc20")["amount"] == 1000 * 10**6
+    assert _credits(mock_accounting) == [(_id_bytes(claim.record), 1000 * 10**6)]
+    entry = engine.get_credited_deposit(claim.record.deposit_id_hex, claim.record.beneficiary)
+    assert [t["kyt"] for t in entry["incoming_txes"]] == ["clean", "flagged"]
     assert (await _claim(engine, "erc20")).status is BalanceClaimStatus.NONE
 
 
@@ -1447,3 +1476,51 @@ async def test_a_zero_value_transfer_out_is_not_a_withdraw(engine, chain):
     claim = await _claim(engine, "native")
 
     assert [t["amount"] for t in claim.record.incoming_txes] == [10**17]
+
+
+@pytest.mark.asyncio
+async def test_a_tx_without_a_verdict_holds_the_sweep_until_a_later_pass(
+    engine, mock_accounting, chain, kyt_provider
+):
+    """The provider may answer after minutes or be down: nothing is funded meanwhile, no error
+    is saved, and each pass asks only about the txes still without a verdict."""
+    chain.deposit(5 * 10**6, native=False, block=2)
+    kyt_provider.verdicts[_tx_hash(3)] = KytVerdict.PENDING
+    claim = await _claim(engine, "erc20")
+
+    await engine.sweep(_id_bytes(claim.record))
+    kyt_provider.verdicts[_tx_hash(3)] = OSError("provider down")
+    kyt_provider.asked.clear()
+    await engine.sweep(_id_bytes(claim.record))
+
+    assert kyt_provider.asked == [_tx_hash(3)]
+    mock_accounting.generate_gas_funding_tx.assert_not_called()
+    saved = engine.get_record_by_deposit_id(claim.record.deposit_id_hex)
+    assert [t.get("kyt") for t in saved.incoming_txes] == ["clean", None]
+    assert saved.error is None
+
+    kyt_provider.verdicts[_tx_hash(3)] = KytVerdict.CLEAN
+    await _sweep_until_credited(engine, chain, claim.record)
+
+    assert _credits(mock_accounting) == [(_id_bytes(claim.record), 1005 * 10**6)]
+
+
+@pytest.mark.asyncio
+async def test_with_every_tx_held_nothing_is_funded_and_a_later_deposit_is_claimed_alone(
+    engine, mock_accounting, chain, kyt_provider
+):
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.REVIEW
+    claim = await _claim(engine, "erc20")
+
+    await engine.sweep(_id_bytes(claim.record))
+
+    mock_accounting.generate_gas_funding_tx.assert_not_called()
+    mock_accounting.credit_deposit.assert_not_called()
+    assert engine.get_record_by_deposit_id(claim.record.deposit_id_hex) is None
+    entry = engine.get_credited_deposit(claim.record.deposit_id_hex, claim.record.beneficiary)
+    assert [t["kyt"] for t in entry["incoming_txes"]] == ["review"]
+
+    chain.deposit(3 * 10**6, native=False, block=START_HEAD + 1)
+    await chain.advance(START_HEAD + 1 + FINALITY_DEPTH)
+    again = await _claim(engine, "erc20")
+    assert [t["amount"] for t in again.record.incoming_txes] == [3 * 10**6]
