@@ -355,7 +355,7 @@
             "description": "Pending deposits only, from GET /deposits/status. Null until the sweep tx is signed, or when the chain can't be read."
           },
           "incoming_txes": {
-            "description": "Source chain transactions the sweep covered, adding up to amount. Stored inside ROFL storage once the deposit was credited.",
+            "description": "Source chain transactions the deposit claimed; the clean ones add up to amount. Stored inside ROFL storage once the deposit was credited or held.",
             "items": {
               "$ref": "#/components/schemas/DepositIncomingTx"
             },
@@ -365,6 +365,7 @@
           "status": {
             "enum": [
               "credited",
+              "held",
               "pending",
               "error",
               "none"
@@ -412,7 +413,7 @@
         "type": "object"
       },
       "DepositIncomingTx": {
-        "description": "A transfer to the deposit address that a sweep moves.",
+        "description": "A transfer to the deposit address that a sweep claimed.",
         "properties": {
           "amount": {
             "title": "Amount",
@@ -425,6 +426,23 @@
           "from_address": {
             "title": "From Address",
             "type": "string"
+          },
+          "kyt": {
+            "anyOf": [
+              {
+                "enum": [
+                  "clean",
+                  "flagged",
+                  "review"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "KYT verdict, null until there is one. Only clean transactions are swept; the others stay at the deposit address for an emergency withdraw.",
+            "title": "Kyt"
           },
           "tx_hash": {
             "title": "Tx Hash",

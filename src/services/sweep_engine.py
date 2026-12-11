@@ -497,8 +497,8 @@ class SweepEngine:
         tmp.write_text(json.dumps(scan))
         os.replace(str(tmp), str(path))
 
-    def get_credited_deposit(self, deposit_id_hex: str, beneficiary: str) -> dict | None:
-        """Local metadata of a credited deposit of ``beneficiary``, if this ROFL credited it."""
+    def get_finished_deposit(self, deposit_id_hex: str, beneficiary: str) -> dict | None:
+        """Local metadata of a credited or held deposit of ``beneficiary``, if this ROFL kept it."""
         for path in self._state_dir.glob("scan_*.json"):
             credited = json.loads(path.read_text()).get("deposits", {})
             entry = credited.get(deposit_id_hex.lower())
