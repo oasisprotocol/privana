@@ -105,14 +105,21 @@ class FakeChain:
             }
         )
 
-    def deposit(self, amount: int, *, native: bool = True, block: int | None = None) -> None:
-        """A user deposit lands at ``block`` (the head by default)."""
+    def deposit(
+        self,
+        amount: int,
+        *,
+        native: bool = True,
+        block: int | None = None,
+        sender: str = DEPOSITOR,
+    ) -> None:
+        """A user deposit from ``sender`` lands at ``block`` (the head by default)."""
         block = self.head if block is None else block
         if native:
             self.native += amount
         else:
             self.token += amount
-        self._log_transfer("external" if native else "erc20", amount, block)
+        self._log_transfer("external" if native else "erc20", amount, block, sender)
 
     @property
     def nonce(self) -> int:

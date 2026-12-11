@@ -142,8 +142,10 @@ The response is a list of the in-flight deposits, each with `status="pending"`, 
 
 - `202`: the list is not empty — a sweep was started, or the one already in flight is
   reported (repeated claims never start a second sweep).
-- `200` with `[]`: nothing in flight — no new final transfers, less than the chain's minimum
-  deposit, or another sweep holds the address right now (check again shortly).
+- `200` with `[]`: nothing in flight — no new final transfer of at least the minimum deposit,
+  or another sweep holds the address right now (check again shortly). A transfer below the
+  minimum is never claimed, even next to bigger ones: it stays at the address for an emergency
+  withdraw.
 
 A check without `token_id` reads all balances and starts one sweep per asset that
 has something to claim; an address runs its sweeps one after another. Poll

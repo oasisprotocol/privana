@@ -53,6 +53,7 @@ def _settings(monkeypatch):
         token_infos={"0x" + "11" * 32: {"min_deposit": 0}, "0x" + "22" * 32: {"min_deposit": 0}},
     )
     monkeypatch.setattr("src.services.sweep_engine.load_settings", lambda: settings)
+    return settings
 
 
 @pytest.fixture(autouse=True)
@@ -1524,3 +1525,25 @@ async def test_with_every_tx_held_nothing_is_funded_and_a_later_deposit_is_claim
     await chain.advance(START_HEAD + 1 + FINALITY_DEPTH)
     again = await _claim(engine, "erc20")
     assert [t["amount"] for t in again.record.incoming_txes] == [3 * 10**6]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exempt", [False, True], ids=["below the minimum", "exempt"])
+async def test_each_tx_must_meet_the_minimum_to_be_claimed(
+    engine, mock_accounting, chain, kyt_provider, _settings, exempt
+):
+    """A tx below the minimum is never claimed or screened, even next to a bigger one: it
+    stays at the address for an emergency withdraw."""
+    _settings.token_infos[ERC20_TOKEN]["min_deposit"] = 10 * 10**6
+    if exempt:
+        _settings.limit_exempt_accounts = (Web3.to_checksum_address("0x" + "bb" * 20),)
+    chain.deposit(10**6, native=False, block=2)
+    claim = await _claim(engine, "erc20")
+
+    await _sweep_until_credited(engine, chain, claim.record)
+
+    claimed = [_tx_hash(2), _tx_hash(3)] if exempt else [_tx_hash(2)]
+    assert [t["tx_hash"] for t in claim.record.incoming_txes] == claimed
+    assert kyt_provider.asked == claimed
+    amount = 1001 * 10**6 if exempt else 1000 * 10**6
+    assert _credits(mock_accounting) == [(_id_bytes(claim.record), amount)]
