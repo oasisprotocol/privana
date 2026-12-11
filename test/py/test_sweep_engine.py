@@ -1413,3 +1413,21 @@ async def test_a_deposit_with_pending_funding_is_not_reclaimed(engine, chain, mo
 
     assert claim.status is BalanceClaimStatus.IN_FLIGHT
     assert claim.record.deposit_id_hex == record.deposit_id_hex
+
+
+@pytest.mark.asyncio
+async def test_one_tx_funding_an_address_twice_is_one_deposit_of_both_transfers(engine, chain):
+    """A tx with two transfers to the address: both are claimed and summed, and the tx hash
+    finds the one deposit."""
+    tx_hash = "0x" + "ab" * 32
+    for amount in (3 * 10**6, 4 * 10**6):
+        chain.token += amount
+        chain._log_transfer("erc20", amount, 2, tx_hash=tx_hash)
+
+    claim = await _claim(engine, "erc20")
+
+    assert [t["amount"] for t in claim.record.incoming_txes] == [1000 * 10**6, 3 * 10**6, 4 * 10**6]
+    assert claim.record.amount == 1007 * 10**6
+    assert engine.get_deposit_ids_by_tx_hash(tx_hash, claim.record.beneficiary) == [
+        claim.record.deposit_id_hex
+    ]

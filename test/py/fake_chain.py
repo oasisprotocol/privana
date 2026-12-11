@@ -86,12 +86,18 @@ class FakeChain:
         )
 
     def _log_transfer(
-        self, category: str, amount: int, block: int, sender=DEPOSITOR, to=DEPOSIT_ADDRESS
+        self,
+        category: str,
+        amount: int,
+        block: int,
+        sender=DEPOSITOR,
+        to=DEPOSIT_ADDRESS,
+        tx_hash: str | None = None,
     ) -> None:
         self.transfers.append(
             {
                 "category": category,
-                "hash": "0x" + f"{len(self.transfers) + 1:064x}",
+                "hash": tx_hash or "0x" + f"{len(self.transfers) + 1:064x}",
                 "from": sender,
                 "to": to,
                 "blockNum": hex(block),

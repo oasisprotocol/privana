@@ -506,9 +506,19 @@ def test_deposit_status_credited_on_chain(monkeypatch, tmp_path) -> None:
     assert body["incoming_txes"] == [{**incoming_tx, "amount": "50000000"}]
 
 
-def test_deposit_ids_by_tx_lists_every_deposit_the_tx_funded(monkeypatch, tmp_path) -> None:
-    """One tx funds two deposit addresses of the caller: both deposit ids, and status takes a
-    deposit id only."""
+@pytest.mark.parametrize(
+    "funded",
+    [
+        [("0x" + "aa" * 20, TOKEN_ID_HEX), ("0x" + "bb" * 20, TOKEN_ID_HEX)],
+        [("0x" + "aa" * 20, TOKEN_ID_HEX), ("0x" + "aa" * 20, "0x" + "22" * 32)],
+    ],
+    ids=["two deposit addresses", "two tokens to one address"],
+)
+def test_deposit_ids_by_tx_lists_every_deposit_of_the_caller_the_tx_funded(
+    monkeypatch, tmp_path, funded
+) -> None:
+    """One tx funds two deposits of the caller and one of another user: the caller gets both
+    of theirs only, and status takes a deposit id only."""
     engine = _status_processor(monkeypatch, tmp_path, lambda _deposit_id: False)
     incoming_tx = {
         "tx_hash": "0x" + "ab" * 32,
@@ -516,26 +526,29 @@ def test_deposit_ids_by_tx_lists_every_deposit_the_tx_funded(monkeypatch, tmp_pa
         "amount": 50000000,
         "block": 7,
     }
-    deposit_ids = [DEPOSIT_ID_HEX, "0x" + "02" * 32]
-    for deposit_address, deposit_id_hex in zip(("0x" + "aa" * 20, "0x" + "bb" * 20), deposit_ids):
+    deposits = [
+        (deposit_address, token_id_hex, BENEFICIARY, "0x" + f"{n:02x}" * 32)
+        for n, (deposit_address, token_id_hex) in enumerate(funded, start=1)
+    ] + [("0x" + "cc" * 20, TOKEN_ID_HEX, "0x" + "ee" * 20, "0x" + "03" * 32)]
+    for deposit_address, token_id_hex, beneficiary, deposit_id_hex in deposits:
         credited = SweepRecord(
             deposit_address=deposit_address,
             chain_id=84532,
             state=SweepState.SWEEP_PREPARED,
-            beneficiary=BENEFICIARY,
+            beneficiary=beneficiary,
             chain_type="evm",
             version=0,
-            token_id_hex=TOKEN_ID_HEX,
+            token_id_hex=token_id_hex,
             deposit_id_hex=deposit_id_hex,
             incoming_txes=[incoming_tx],
         )
-        engine._save_scanned_block(TOKEN_ID_HEX, deposit_address, 7, credited=credited)
+        engine._save_scanned_block(token_id_hex, deposit_address, 7, credited=credited)
 
     client = _make_authed_client(monkeypatch)
     response = client.get(f"/v1/accounting/deposits/by-tx/{incoming_tx['tx_hash']}")
 
     assert response.status_code == 200
-    assert sorted(response.json()) == sorted(deposit_ids)
+    assert sorted(response.json()) == ["0x" + "01" * 32, "0x" + "02" * 32]
     response = client.get(f"/v1/accounting/deposits/status/{incoming_tx['tx_hash']}")
     assert response.status_code == 404
 
