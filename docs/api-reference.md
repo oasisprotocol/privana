@@ -151,6 +151,9 @@ has something to claim; an address runs its sweeps one after another. Poll
 `incoming_txes` in the response while the ROFL's storage has them; otherwise the list is empty.
 A client can get deposit id at later time from `GET /deposits/by-tx/{tx_hash}`: the ids of the
 caller's deposits, in flight or credited, provided incoming tx (one tx can trigger several deposits).
+Each incoming tx gets a KYT verdict (`kyt`, null until there is one) before anything is swept.
+Only `clean` ones are swept and credited; `flagged` and `review` ones stay at the deposit
+address for an emergency withdraw. A deposit whose txes were all held ends as `held`.
 
 Native sweeps are paid for by the operator: gas is funded to the deposit address for each claim,
 and whatever it leaves behind stays at the address and is never credited.
