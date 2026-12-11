@@ -548,7 +548,7 @@ async def get_deposit_ids_by_tx(
     tx_hash: str,
     beneficiary: str = Depends(_require_caller),
 ) -> list[str]:
-    """deposit_ids of the caller's deposits with this incoming tx, for a client that lost them."""
+    """deposit_ids of the caller's deposits corresponding to the given incoming tx."""
     return get_deposit_processor().get_deposit_ids_by_tx_hash(_normalise_hex(tx_hash), beneficiary)
 
 
