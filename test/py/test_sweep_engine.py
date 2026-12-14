@@ -1279,6 +1279,19 @@ async def test_a_deposit_after_funds_left_the_address_is_claimed_alone(
 
 
 @pytest.mark.asyncio
+async def test_an_erc20_sweep_does_not_hide_earlier_native_deposits(engine, chain):
+    """Without a scan file, the native transfer of 0 an ERC20 sweep is listed as took no
+    native funds, so a native deposit before it is still claimed."""
+    chain.deposit(10**17, block=600)
+    chain._log_transfer("external", 0, 700, DEPOSIT_ADDRESS, "0x" + "cc" * 20)
+
+    claim = await _claim(engine, "native")
+
+    assert claim.status is BalanceClaimStatus.STARTED
+    assert 10**17 in [t["amount"] for t in claim.record.incoming_txes]
+
+
+@pytest.mark.asyncio
 async def test_a_withdraw_after_a_credited_sweep_does_not_strand_later_deposits(
     engine, mock_accounting, chain
 ):

@@ -566,8 +566,9 @@ class SweepEngine:
         our_sweep_hash: Optional[str],
     ) -> Optional[int]:
         """Block of the last transfer of the asset out of ``deposit_address`` in the range that
-        is not ``our_sweep_hash``: an emergency withdraw. Every incoming tx up to that block
-        counts as withdrawn, so a sweep never moves funds held at the address in its place."""
+        is not ``our_sweep_hash``: an emergency withdraw, or with no hash also a sweep. Every
+        incoming tx up to that block counts as withdrawn, so a sweep never moves funds held at
+        the address in its place."""
         params = _transfer_query(chain_id, token_address, from_block, to_block)
         params["fromAddress"] = deposit_address
         blocks = [
@@ -596,31 +597,6 @@ class SweepEngine:
             if not result.get("pageKey"):
                 return transfers
             params["pageKey"] = result["pageKey"]
-
-    async def _last_outgoing_block(
-        self,
-        w3: AsyncWeb3,
-        chain_id: int,
-        deposit_address: str,
-        token_address: Optional[str],
-        from_block: int,
-        to_block: int,
-    ) -> Optional[int]:
-        """Block of the last transfer of the asset out of ``deposit_address`` in the range:
-        a sweep or an emergency withdraw. Only the newest is fetched."""
-        params = _transfer_query(chain_id, token_address, from_block, to_block)
-        params["fromAddress"] = deposit_address
-        params["order"] = "desc"
-        params["maxCount"] = 1
-        response = await w3.provider.make_request(
-            RPCEndpoint("alchemy_getAssetTransfers"), [params]
-        )
-        if "error" in response:
-            raise ValueError(
-                f"alchemy_getAssetTransfers failed on chain {chain_id}: {response['error']}"
-            )
-        transfers = response["result"]["transfers"]
-        return int(transfers[0]["blockNum"], 16) if transfers else None
 
     async def claim_balance(
         self,
@@ -652,8 +628,8 @@ class SweepEngine:
             # the address's last outgoing transfer. Before the upgrade a sweep took the whole
             # balance; after a storage loss, deposits that landed just before the last sweep
             # stay at the address rather than being credited twice.
-            last_out = await self._last_outgoing_block(
-                w3, chain_id, deposit_address, token_address, 0, to_block
+            last_out = await self._withdrawn_at(
+                w3, chain_id, deposit_address, token_address, 0, to_block, None
             )
             from_block = (last_out or 0) + 1
         else:
