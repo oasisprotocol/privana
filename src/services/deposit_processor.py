@@ -18,6 +18,7 @@ from typing import Dict
 
 from web3 import Web3
 
+from src.clients.kyt import KytVerdict
 from src.config import load_settings
 from src.config.chain_config import CHAIN_CONFIGS
 from src.models.private_read import PrivateReadAuth
@@ -233,7 +234,8 @@ class DepositProcessor:
         return self._sweep.get_deposit_ids_by_tx_hash(tx_hash, beneficiary)
 
     async def get_status(self, deposit_id_hex: str, beneficiary: str) -> Dict | None:
-        """The local sweep record's status, else the on-chain credit, else held by KYT."""
+        """The local sweep record's status, else of the finished deposit: credited, or an error
+        if no tx passed KYT."""
         status = self.get_deposit_status(deposit_id_hex, beneficiary)
         if status is not None:
             if status["status"] == "pending":
@@ -246,13 +248,15 @@ class DepositProcessor:
         finished = self._sweep.get_finished_deposit(deposit_id_hex, beneficiary)
         if finished is None:
             return None
-        deposit_id = bytes.fromhex(deposit_id_hex.removeprefix("0x"))
-        credited = await self._accounting.is_deposit_processed(deposit_id)
-        return {
-            "status": "credited" if credited else "held",  # held: every tx held by KYT
+        status = {
+            "status": "credited",
             "deposit_id": deposit_id_hex,
             "incoming_txes": [{**t, "amount": str(t["amount"])} for t in finished["incoming_txes"]],
         }
+        kyt = {t.get("kyt") for t in finished["incoming_txes"]}
+        if kyt and kyt <= {KytVerdict.FLAGGED, KytVerdict.REVIEW}:
+            status.update(status="error", detail="No transfer passed KYT")
+        return status
 
     async def get_finality_progress(
         self, deposit_id_hex: str, beneficiary: str

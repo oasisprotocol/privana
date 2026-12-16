@@ -11,10 +11,10 @@ _HTTP_TIMEOUT = httpx.Timeout(connect=5, read=10, write=5, pool=5)
 
 
 class KytVerdict(str, Enum):
-    CLEAN = "clean"  # swept and credited
-    FLAGGED = "flagged"  # held at the deposit address
-    REVIEW = "review"  # held at the deposit address until someone reviews it
     PENDING = "pending"  # no answer yet; asked again on the next pass
+    CLEAN = "clean"  # swept and credited
+    FLAGGED = "flagged"  # stays at the deposit address
+    REVIEW = "review"  # the KYT provider refused to screen it; stays like a flagged one
 
 
 async def screen(

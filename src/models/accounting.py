@@ -662,7 +662,7 @@ class DepositIncomingTx(BaseModel):
 class DepositCheckResponse(BaseModel):
     """Response for deposit check status."""
 
-    status: Literal["credited", "held", "pending", "error", "none"]
+    status: Literal["credited", "pending", "error", "none"]
     deposit_id: str | None = None
     amount: str | None = None
     token_id: str | None = None
@@ -671,7 +671,7 @@ class DepositCheckResponse(BaseModel):
         default_factory=list,
         description=(
             "Source chain transactions the deposit claimed; the clean ones add up to amount. "
-            "Stored inside ROFL storage once the deposit was credited or held."
+            "Stored inside ROFL storage once the deposit was credited or no tx passed KYT."
         ),
     )
     finality: DepositFinalityProgress | None = Field(

@@ -461,33 +461,29 @@ def test_deposit_status_route_rejects_expired_or_empty_siwe_token(monkeypatch) -
     mock_processor.get_status.assert_not_called()
 
 
-def _status_processor(monkeypatch, tmp_path, is_deposit_processed) -> SweepEngine:
-    """A real processor with no sweep records, whose chain credits per is_deposit_processed."""
+def _status_processor(monkeypatch, tmp_path) -> SweepEngine:
+    """A real processor with no sweep records."""
     accounting = MagicMock()
-    accounting.is_deposit_processed = AsyncMock(side_effect=is_deposit_processed)
     engine = SweepEngine(accounting_service=accounting, chain_rpc_urls={}, state_dir=str(tmp_path))
     processor = DepositProcessor(sweep_engine=engine, accounting_service=accounting)
     monkeypatch.setattr(routes, "get_deposit_processor", lambda: processor)
     return engine
 
 
-@pytest.mark.parametrize("credited_on_chain, status", [(True, "credited"), (False, "held")])
-def test_deposit_status_of_a_finished_deposit(
-    monkeypatch, tmp_path, credited_on_chain, status
-) -> None:
-    """With no local record, a deposit credited on-chain is credited and one this ROFL kept
-    without a credit is held by KYT, both with the incoming txes and their verdicts."""
-    engine = _status_processor(
-        monkeypatch,
-        tmp_path,
-        lambda deposit_id: credited_on_chain and deposit_id == bytes.fromhex(DEPOSIT_ID_HEX[2:]),
-    )
+@pytest.mark.parametrize(
+    "kyt, status",
+    [("clean", "credited"), (None, "credited"), ("flagged", "error"), ("review", "error")],
+)
+def test_deposit_status_of_a_finished_deposit(monkeypatch, tmp_path, kyt, status) -> None:
+    """With no local record, the kept txes tell the status: an error only if none passed KYT.
+    A tx without a verdict was credited before KYT."""
+    engine = _status_processor(monkeypatch, tmp_path)
     incoming_tx = {
         "tx_hash": "0x" + "ab" * 32,
         "from_address": "0x" + "cd" * 20,
         "amount": 50000000,
         "block": 7,
-        "kyt": "flagged",
+        "kyt": kyt,
     }
     finished = SweepRecord(
         deposit_address="0x" + "aa" * 20,
@@ -514,7 +510,7 @@ def test_deposit_status_of_a_finished_deposit(
 
 def test_deposit_status_hides_another_users_credit(monkeypatch, tmp_path) -> None:
     """Deposit ids are public in the credit event: another user's credited deposit is a 404."""
-    engine = _status_processor(monkeypatch, tmp_path, lambda deposit_id: True)
+    engine = _status_processor(monkeypatch, tmp_path)
     credited = SweepRecord(
         deposit_address="0x" + "aa" * 20,
         chain_id=84532,
@@ -547,8 +543,7 @@ def test_deposit_ids_by_tx_lists_every_deposit_of_the_caller_the_tx_funded(
     """One tx funds two deposits of the caller and one of another user: the caller gets both
     of theirs once each, even when a credited one's record is still on disk, and status takes
     a deposit id only."""
-    credited_ids = {bytes([n]) * 32 for n in (1, 2, 3)}
-    engine = _status_processor(monkeypatch, tmp_path, lambda deposit_id: deposit_id in credited_ids)
+    engine = _status_processor(monkeypatch, tmp_path)
     incoming_tx = {
         "tx_hash": "0x" + "ab" * 32,
         "from_address": "0x" + "cd" * 20,
@@ -650,8 +645,8 @@ def test_deposit_status_reports_confirmations_while_the_sweep_awaits_finality(
 
 
 def test_deposit_status_not_found(monkeypatch, tmp_path) -> None:
-    """When no local record and not on-chain, return 404."""
-    _status_processor(monkeypatch, tmp_path, lambda deposit_id: False)
+    """Neither an unfinished nor a finished deposit: 404."""
+    _status_processor(monkeypatch, tmp_path)
 
     client = _make_authed_client(monkeypatch)
     response = client.get(f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}")

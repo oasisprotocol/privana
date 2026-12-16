@@ -33,7 +33,6 @@ def mock_sweep_engine():
 def mock_accounting():
     svc = AsyncMock()
     svc.get_deposit_address = AsyncMock(return_value="0x" + "aa" * 20)
-    svc.is_deposit_processed = AsyncMock(return_value=False)  # not yet processed by default
     return svc
 
 

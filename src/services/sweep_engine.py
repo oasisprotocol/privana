@@ -5,8 +5,8 @@ State machine per deposit (one record per token and deposit address, with a rand
     (no record) → SCHEDULED → GAS_FUNDED → SWEEP_PREPARED → SWEPT → (credit) → record deleted
 
     Before the gas funding, every incoming tx gets a KYT verdict. The provider may take
-    minutes, so a pass that is still missing one ends there and the next pass asks again.
-    Only clean txes are swept and credited; flagged ones stay at the deposit address.
+    minutes: a pass with no clean tx yet ends there and the next pass asks again. Only clean
+    txes are swept and credited; flagged ones stay at the deposit address.
 
     Funding, signing and sending a sweep hold the per-address lock until the sweep tx is
     mined, so the next sweep of the address signs with the nonce after it. The wait until
@@ -147,8 +147,6 @@ class DepositAccountingProtocol(Protocol):
         version: int,
         siwe_token: bytes,
     ) -> str: ...
-
-    async def is_deposit_processed(self, deposit_id: bytes) -> bool: ...
 
 
 def _to_hex(value) -> str:
@@ -520,7 +518,7 @@ class SweepEngine:
         os.replace(str(tmp), str(path))
 
     def get_finished_deposit(self, deposit_id_hex: str, beneficiary: str) -> dict | None:
-        """Local metadata of a credited or held deposit of ``beneficiary``, if this ROFL kept it."""
+        """Local metadata of a finished deposit of ``beneficiary``, if this ROFL kept it."""
         for path in self._state_dir.glob("scan_*.json"):
             credited = json.loads(path.read_text()).get("deposits", {})
             entry = credited.get(deposit_id_hex.lower())
@@ -640,8 +638,8 @@ class SweepEngine:
         """Schedule a sweep of the transfers of one asset to a deposit address.
 
         Only transfers ``finality_depth`` blocks deep and at or above the minimum deposit are
-        claimed, so a reorg can't drop one after it was saved, and each comes once: the scan file starts the next claim after
-        the last credited sweep.
+        claimed, so a reorg can't drop one after it was saved, and each comes once: the scan
+        file starts the next claim after the last finished deposit.
         """
         in_flight = self.get_record(token_id_hex, deposit_address)
         if (
@@ -901,9 +899,10 @@ class SweepEngine:
         saved after, so a restart never asks again about a tx that has one; a pending one, or
         any when the service can't be reached, is asked about again on the next pass. The
         clean ones are swept as soon as there is one, and the amount becomes their sum; txes
-        still pending then move to a deposit of their own once it is credited. With no clean tx, the deposit waits
-        while any is pending (a claim meanwhile adds new transfers to it), and otherwise ends
-        here: the scan file keeps its txes and moves past them, and the record is deleted.
+        still pending then move to a deposit of their own once it is credited. With no clean
+        tx, the deposit waits while any is pending (a claim meanwhile adds new transfers to it),
+        and otherwise ends here: the scan file keeps its txes and moves past them, and the
+        record is deleted.
         """
         if not record.incoming_txes:
             # Claimed before the txes were saved on the record: claim them again to screen them.

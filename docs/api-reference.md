@@ -158,7 +158,7 @@ decides) before anything is swept. As soon as one is `clean`, the clean ones are
 `pending` one then moves to the next deposit. While none is `clean`, later transfers join the
 waiting deposit.
 Only `clean` ones are swept and credited; `flagged` and `review` ones stay at the deposit
-address for an emergency withdraw. A deposit whose txes were all held ends as `held`.
+address for an emergency withdraw. A deposit with no `clean` tx ends as `error`.
 
 Native sweeps are paid for by the operator: gas is funded to the deposit address for each claim,
 and whatever it leaves behind stays at the address and is never credited.
