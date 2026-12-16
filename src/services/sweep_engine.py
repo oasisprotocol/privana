@@ -464,7 +464,7 @@ class SweepEngine:
             return {}
         return json.loads(path.read_text())
 
-    def _save_scanned_block(
+    def _save_scan(
         self,
         token_id_hex: str,
         deposit_address: str,
@@ -780,7 +780,7 @@ class SweepEngine:
                     record.amount,
                     [t["tx_hash"] for t in record.incoming_txes],
                 )
-                self._save_scanned_block(
+                self._save_scan(
                     record.token_id_hex,
                     record.deposit_address,
                     record.scanned_to_block or None,

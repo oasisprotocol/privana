@@ -1315,10 +1315,10 @@ async def test_a_claim_racing_a_credit_does_not_reclaim_its_transfers(engine, ch
     read_balance = engine._get_balance
 
     async def credit_lands_during_the_read(*args):
-        engine._save_scanned_block(NATIVE_TOKEN, DEPOSIT_ADDRESS, START_HEAD)
+        engine._save_scan(NATIVE_TOKEN, DEPOSIT_ADDRESS, START_HEAD)
         return await read_balance(*args)
 
-    engine._save_scanned_block(NATIVE_TOKEN, DEPOSIT_ADDRESS, 0)
+    engine._save_scan(NATIVE_TOKEN, DEPOSIT_ADDRESS, 0)
     with patch.object(engine, "_get_balance", credit_lands_during_the_read):
         claim = await _claim(engine, "native")
 
@@ -1454,7 +1454,7 @@ async def test_a_sweep_waits_until_the_addresss_last_tx_is_old_enough_to_be_list
 @pytest.mark.asyncio
 async def test_a_zero_value_transfer_out_is_not_a_withdraw(engine, chain):
     """An ERC20 sweep is also listed as a native transfer of 0 out of the address."""
-    engine._save_scanned_block(NATIVE_TOKEN, DEPOSIT_ADDRESS, 1)
+    engine._save_scan(NATIVE_TOKEN, DEPOSIT_ADDRESS, 1)
     chain.deposit(10**17, block=2)
     chain._log_transfer("external", 0, 3, DEPOSIT_ADDRESS, "0x" + "cc" * 20)
 
