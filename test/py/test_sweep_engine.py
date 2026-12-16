@@ -1620,6 +1620,28 @@ def test_only_txes_kyt_is_deciding_pass_to_one_successor(engine):
 
 
 @pytest.mark.asyncio
+async def test_a_successors_sweep_does_not_make_the_one_before_it_a_withdraw(
+    engine, chain, kyt_provider
+):
+    """A transfer that landed between the claim and the first sweep is still credited after the
+    successor was swept too."""
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.PENDING
+    chain.deposit(5 * 10**6, native=False, block=2)
+    parent = (await _claim(engine, "erc20")).record
+    chain.deposit(7 * 10**6, native=False, block=parent.scanned_to_block + 1)
+    await _sweep_until_credited(engine, chain, parent)
+    (successor,) = engine._records()
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.CLEAN
+    await _sweep_until_credited(engine, chain, successor)
+    await chain.advance(chain.head + FINALITY_DEPTH)
+
+    claim = await _claim(engine, "erc20")
+
+    assert claim.status is BalanceClaimStatus.STARTED
+    assert [t["amount"] for t in claim.record.incoming_txes] == [7 * 10**6]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("answer", ["error", "missing"])
 async def test_no_answer_from_kyt_is_never_clean(
     engine, mock_accounting, chain, kyt_provider, answer

@@ -481,9 +481,9 @@ class SweepEngine:
 
     def _load_scan(self, token_id_hex: str, deposit_address: str) -> dict:
         """Scan file of this token and address: ``scanned_to_block``, the last block a finished
-        deposit covered, ``sweep_tx_hash`` of the last credited sweep, and ``deposits`` with the
-        beneficiary and incoming txes of each finished deposit_id, credited or held by KYT.
-        Empty before one."""
+        deposit covered, and ``deposits`` with the beneficiary, incoming txes and source chain
+        ``sweep_tx_hash`` (None if no tx passed KYT) of each finished deposit_id. Empty before
+        one."""
         path = self._scan_path(token_id_hex, deposit_address)
         if not path.exists():
             return {}
@@ -504,10 +504,9 @@ class SweepEngine:
             scan["scanned_to_block"] = block
         deposits = scan.setdefault("deposits", {})
         if finished is not None:
-            if finished.sweep_tx_hash:
-                scan["sweep_tx_hash"] = finished.sweep_tx_hash
             deposits[finished.deposit_id_hex.lower()] = {
                 "beneficiary": finished.beneficiary,
+                "sweep_tx_hash": finished.sweep_tx_hash,
                 "incoming_txes": [
                     t for t in finished.incoming_txes if t.get("kyt") != KytVerdict.PENDING
                 ],
@@ -592,18 +591,25 @@ class SweepEngine:
         token_address: Optional[str],
         from_block: int,
         to_block: int,
-        our_sweep_hash: Optional[str] = None,
+        scan: Optional[dict] = None,
     ) -> list[dict]:
         """Transfers of the asset out of ``deposit_address`` in [from_block, to_block], oldest
-        first, without ``our_sweep_hash``: emergency withdraws, or with no hash also sweeps."""
+        first, without the sweeps saved in ``scan``: emergency withdraws, or with no scan also
+        sweeps."""
         params = _transfer_query(chain_id, token_address, from_block, to_block)
         params["fromAddress"] = deposit_address
+        # Not only the last one: a successor can be swept before the cursor passes the sweep of
+        # the deposit it came from.
+        our_sweeps = {
+            (deposit.get("sweep_tx_hash") or "").lower()
+            for deposit in (scan or {}).get("deposits", {}).values()
+        }
         return [
             {"tx_hash": transfer["hash"], "block": int(transfer["blockNum"], 16)}
             for transfer in await self._asset_transfers(w3, chain_id, params)
             # An ERC20 sweep is also listed as a native transfer of 0; it takes nothing.
             if int(transfer["rawContract"]["value"], 16) > 0
-            and transfer["hash"].lower() != (our_sweep_hash or "").lower()
+            and transfer["hash"].lower() not in our_sweeps
         ]
 
     async def _asset_transfers(self, w3: AsyncWeb3, chain_id: int, params: dict) -> list[dict]:
@@ -674,7 +680,7 @@ class SweepEngine:
             token_address,
             from_block,
             to_block,
-            scan.get("sweep_tx_hash"),
+            scan,
         )
         if withdraws:
             # Some funds left the address via emergency withdraw. Transfers up to that withdraw's
@@ -1104,7 +1110,7 @@ class SweepEngine:
             record.token_address,
             record.scanned_to_block + 1,
             head,
-            self._load_scan(record.token_id_hex, deposit_address).get("sweep_tx_hash"),
+            self._load_scan(record.token_id_hex, deposit_address),
         )
         if withdraws:
             self._delete_record(record.deposit_id_hex)
