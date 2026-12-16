@@ -626,8 +626,9 @@ async def test_claim_reschedules_a_record_that_failed_before_broadcast(engine):
         retry = await engine.claim_balance(**args)
 
         assert retry.status is BalanceClaimStatus.STARTED
-        assert retry.record.deposit_id_hex != failed.deposit_id_hex
-        assert engine.get_record_by_deposit_id(failed.deposit_id_hex) is None
+        # Saved over the failed one: a crash never leaves two records of the same transfers.
+        assert retry.record.deposit_id_hex == failed.deposit_id_hex
+        assert [r.error for r in engine._records()] == [None]
 
         # Once a sweep tx may exist the record is kept for recovery.
         retry.record.error, retry.record.sweep_tx_hash = "timed out", "0x" + "dd" * 32

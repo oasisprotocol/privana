@@ -700,7 +700,6 @@ class SweepEngine:
             return BalanceClaim(BalanceClaimStatus.NONE)
 
         deposit_id_hex = _to_hex(os.urandom(32))
-        replaced = None  # deleted only once its replacement is saved
         existing = self.get_record(token_id_hex, deposit_address)
         if existing is not None:
             if self._get_deposit_id_lock(existing.deposit_id_hex).locked():
@@ -710,9 +709,9 @@ class SweepEngine:
             if not waits_on_kyt and (not existing.error or existing.sweep_tx_hash):
                 return BalanceClaim(BalanceClaimStatus.IN_FLIGHT, existing)
             # Nothing on-chain to orphan: a record that failed before any sweep tx existed, or
-            # one only KYT holds back, is replaced by one with its txes and those that came
-            # since. Its txes may lie behind the cursor (passed on by a credited deposit), so
-            # they come from the record, less the ones a withdraw since took.
+            # one only KYT holds back, is saved over with its txes and those that came since.
+            # Its txes may lie behind the cursor (passed on by a credited deposit), so they come
+            # from the record, less the ones a withdraw since took.
             fresh = _tx_ids(incoming_txes)
             kept = [
                 t
@@ -725,12 +724,9 @@ class SweepEngine:
                 if _tx_id(tx) in verdicts:
                     tx["kyt"] = verdicts[_tx_id(tx)]
             total = sum(t["amount"] for t in incoming_txes)
-            if waits_on_kyt:
-                if _tx_ids(incoming_txes) == _tx_ids(existing.incoming_txes):
-                    return BalanceClaim(BalanceClaimStatus.IN_FLIGHT, existing)
-                deposit_id_hex = existing.deposit_id_hex  # the same deposit, saved over below
-            else:
-                replaced = existing.deposit_id_hex
+            if waits_on_kyt and _tx_ids(incoming_txes) == _tx_ids(existing.incoming_txes):
+                return BalanceClaim(BalanceClaimStatus.IN_FLIGHT, existing)
+            deposit_id_hex = existing.deposit_id_hex
 
         if total > balance:
             # Funds are missing that no withdraw explains: stop and leave it for a look.
@@ -778,8 +774,6 @@ class SweepEngine:
             scanned_to_block=to_block,
         )
         self._save_record(record)
-        if replaced is not None:
-            self._delete_record(replaced)
         return BalanceClaim(BalanceClaimStatus.STARTED, record, amount=amount)
 
     async def sweep(self, deposit_id: bytes) -> None:
