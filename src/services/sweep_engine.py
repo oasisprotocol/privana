@@ -870,10 +870,15 @@ class SweepEngine:
         """Save the txes of a credited deposit that KYT is still deciding as a deposit of their
         own, which recovery then drives like any other. Its id derives from the credited one, so
         after a crash before the credited record is deleted, the successor already saved is kept
-        as it is."""
+        as it is, or stays finished."""
         pending = [t for t in record.incoming_txes if t.get("kyt") == KytVerdict.PENDING]
         successor_id = _to_hex(Web3.keccak(hexstr=record.deposit_id_hex))
-        if not pending or self._record_path(successor_id).exists():
+        scan = self._load_scan(record.token_id_hex, record.deposit_address)
+        if (
+            not pending
+            or self._record_path(successor_id).exists()
+            or successor_id.lower() in scan.get("deposits", {})
+        ):
             return
         self._save_record(
             SweepRecord(

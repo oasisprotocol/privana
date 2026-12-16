@@ -1620,6 +1620,24 @@ def test_only_txes_kyt_is_deciding_pass_to_one_successor(engine):
     assert kept.error == "RPC timeout"
 
 
+def test_a_finished_successor_is_not_saved_again(engine):
+    """After a crash recovery drives a credited deposit and its successor: one KYT flagged
+    meanwhile must not come back as pending."""
+    _plan(engine)
+    record = engine.get_record_by_deposit_id("0x" + "22" * 32)
+    tx = {"tx_hash": "0x" + "03" * 32, "from_address": "0x" + "cc" * 20, "amount": 1, "block": 1}
+    record.incoming_txes = [{**tx, "kyt": "pending"}]
+    engine._save_pending_as_successor(record)
+    successor = next(r for r in engine._records() if r.deposit_id_hex != record.deposit_id_hex)
+    successor.incoming_txes[0]["kyt"] = "flagged"
+    engine._save_scan(successor.token_id_hex, successor.deposit_address, None, finished=successor)
+    engine._delete_record(successor.deposit_id_hex)
+
+    engine._save_pending_as_successor(record)
+
+    assert engine.get_record_by_deposit_id(successor.deposit_id_hex) is None
+
+
 @pytest.mark.asyncio
 async def test_a_successors_sweep_does_not_make_the_one_before_it_a_withdraw(
     engine, chain, kyt_provider
