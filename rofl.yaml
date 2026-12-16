@@ -1,5 +1,5 @@
 name: privana
-version: 3.0.2
+version: 3.0.3
 tee: tdx
 kind: container
 resources:
@@ -116,7 +116,9 @@ deployments:
         - id: opcqBGImWWe9/31YpdhuG6fIaXZH0yxv9WI2W0efzFIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
         - id: ocBDVtCyaOYu7WAyUeVtFF6aBqndpEvM/GGp+8cqB+gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
       endorsements:
-        - provider_instance_admin: oasis1qzql9cw9ly746jren7j66jscd36h5c3mfq6d6mct
+        - and:
+          - provider_instance_admin: oasis1qzql9cw9ly746jren7j66jscd36h5c3mfq6d6mct
+          - provider_instance_creator: oasis1qzql9cw9ly746jren7j66jscd36h5c3mfq6d6mct
       fees: endorsing_node
       max_expiration: 3
     secrets:
