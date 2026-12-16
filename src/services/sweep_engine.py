@@ -457,8 +457,8 @@ class SweepEngine:
 
     def _load_scan(self, token_id_hex: str, deposit_address: str) -> dict:
         """Scan file of this token and address: ``scanned_to_block``, the last block a credited
-        sweep covered, ``sweep_tx_hash`` of that sweep, and ``deposits`` with the beneficiary
-        and incoming txes of each credited deposit_id. Empty before one."""
+        sweep covered, ``sweep_tx_hash`` of that sweep on the source chain, and ``deposits`` with
+        the beneficiary and incoming txes of each credited deposit_id. Empty before one."""
         path = self._scan_path(token_id_hex, deposit_address)
         if not path.exists():
             return {}
@@ -555,7 +555,7 @@ class SweepEngine:
             if transfer["from"].lower() != gas_tank
         ]
 
-    async def _withdrawn_at(
+    async def _collect_outgoing_txes(
         self,
         w3: AsyncWeb3,
         chain_id: int,
@@ -563,22 +563,19 @@ class SweepEngine:
         token_address: Optional[str],
         from_block: int,
         to_block: int,
-        our_sweep_hash: Optional[str],
-    ) -> Optional[int]:
-        """Block of the last transfer of the asset out of ``deposit_address`` in the range that
-        is not ``our_sweep_hash``: an emergency withdraw, or with no hash also a sweep. Every
-        incoming tx up to that block counts as withdrawn, so a sweep never moves funds held at
-        the address in its place."""
+        our_sweep_hash: Optional[str] = None,
+    ) -> list[dict]:
+        """Transfers of the asset out of ``deposit_address`` in [from_block, to_block], oldest
+        first, without ``our_sweep_hash``: emergency withdraws, or with no hash also sweeps."""
         params = _transfer_query(chain_id, token_address, from_block, to_block)
         params["fromAddress"] = deposit_address
-        blocks = [
-            int(transfer["blockNum"], 16)
+        return [
+            {"tx_hash": transfer["hash"], "block": int(transfer["blockNum"], 16)}
             for transfer in await self._asset_transfers(w3, chain_id, params)
             # An ERC20 sweep is also listed as a native transfer of 0; it takes nothing.
             if int(transfer["rawContract"]["value"], 16) > 0
             and transfer["hash"].lower() != (our_sweep_hash or "").lower()
         ]
-        return max(blocks, default=None)
 
     async def _asset_transfers(self, w3: AsyncWeb3, chain_id: int, params: dict) -> list[dict]:
         """Every page of alchemy_getAssetTransfers for ``params``, oldest first."""
@@ -624,14 +621,12 @@ class SweepEngine:
         scan = self._load_scan(token_id_hex, deposit_address)
         scanned = scan.get("scanned_to_block")
         if scanned is None:
-            # No scan file (first claim after the upgrade, or storage was lost): start after
-            # the address's last outgoing transfer. Before the upgrade a sweep took the whole
-            # balance; after a storage loss, deposits that landed just before the last sweep
-            # stay at the address rather than being credited twice.
-            last_out = await self._withdrawn_at(
-                w3, chain_id, deposit_address, token_address, 0, to_block, None
+            # No scan file (first claim or storage was lost): start after the address's last
+            # outgoing transfer.
+            sent = await self._collect_outgoing_txes(
+                w3, chain_id, deposit_address, token_address, 0, to_block
             )
-            from_block = (last_out or 0) + 1
+            from_block = sent[-1]["block"] + 1 if sent else 1
         else:
             from_block = scanned + 1
         if to_block < from_block:
@@ -639,7 +634,7 @@ class SweepEngine:
         incoming_txes = await self._collect_incoming_txes(
             w3, chain_id, deposit_address, token_address, from_block, to_block
         )
-        withdrawn_at = await self._withdrawn_at(
+        withdraws = await self._collect_outgoing_txes(
             w3,
             chain_id,
             deposit_address,
@@ -648,11 +643,11 @@ class SweepEngine:
             to_block,
             scan.get("sweep_tx_hash"),
         )
-        if withdrawn_at is not None:
-            # Some funds left the address via emergency withdraw. Transfers up to that withdraw
-            # are not creditable anymore, user should use emergency withdraw to obtain all
-            # funds; transfers arrived after the emergency withdraw are claimed next time.
-            incoming_txes = [t for t in incoming_txes if t["block"] > withdrawn_at]
+        if withdraws:
+            # Some funds left the address via emergency withdraw. Transfers up to that withdraw's
+            # block are not creditable anymore, user should use emergency withdraw to obtain
+            # them; transfers arrived after it are claimed.
+            incoming_txes = [t for t in incoming_txes if t["block"] > withdraws[-1]["block"]]
         total = sum(t["amount"] for t in incoming_txes)
         balance = await self._get_balance(w3, token_address, deposit_address, to_block)
 
@@ -938,7 +933,7 @@ class SweepEngine:
                 record.deposit_id_hex,
             )
             return
-        withdrawn_at = await self._withdrawn_at(
+        withdraws = await self._collect_outgoing_txes(
             w3,
             chain_id,
             deposit_address,
@@ -947,11 +942,12 @@ class SweepEngine:
             head,
             self._load_scan(record.token_id_hex, deposit_address).get("sweep_tx_hash"),
         )
-        if withdrawn_at is not None:
+        if withdraws:
             self._delete_record(record.deposit_id_hex)
             raise ValueError(
-                f"Funds left {deposit_address} on chain {chain_id} at block {withdrawn_at} "
-                f"after sweep {record.deposit_id_hex} was claimed; claim again"
+                f"Funds left {deposit_address} on chain {chain_id} at block "
+                f"{withdraws[-1]['block']} after sweep {record.deposit_id_hex} was claimed; "
+                "claim again"
             )
         available = await self._get_balance(w3, record.token_address, deposit_address)
         if is_native:
