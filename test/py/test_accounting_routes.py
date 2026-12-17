@@ -471,20 +471,31 @@ def _status_processor(monkeypatch, tmp_path) -> SweepEngine:
 
 
 @pytest.mark.parametrize(
-    "kyt, status",
-    [("clean", "credited"), (None, "credited"), ("flagged", "error"), ("review", "error")],
+    "verdicts, status, amount",
+    [
+        (["clean"], "credited", "1"),
+        ([None], "credited", "1"),
+        (["flagged"], "error", None),
+        (["review"], "error", None),
+        (["clean", "flagged", "clean"], "credited", "101"),
+    ],
 )
-def test_deposit_status_of_a_finished_deposit(monkeypatch, tmp_path, kyt, status) -> None:
-    """With no local record, the kept txes tell the status: an error only if none passed KYT.
-    A tx without a verdict was credited before KYT."""
+def test_deposit_status_of_a_finished_deposit(
+    monkeypatch, tmp_path, verdicts, status, amount
+) -> None:
+    """With no local record, the kept txes tell the status: an error only if none passed KYT,
+    and the amount counts only those that did. A tx without a verdict was credited before KYT."""
     engine = _status_processor(monkeypatch, tmp_path)
-    incoming_tx = {
-        "tx_hash": "0x" + "ab" * 32,
-        "from_address": "0x" + "cd" * 20,
-        "amount": 50000000,
-        "block": 7,
-        "kyt": kyt,
-    }
+    incoming_txes = [
+        {
+            "tx_hash": "0x" + f"{i:02x}" * 32,
+            "from_address": "0x" + "cd" * 20,
+            "amount": 10**i,
+            "block": 7,
+            "kyt": kyt,
+        }
+        for i, kyt in enumerate(verdicts)
+    ]
     finished = SweepRecord(
         deposit_address="0x" + "aa" * 20,
         chain_id=84532,
@@ -494,7 +505,7 @@ def test_deposit_status_of_a_finished_deposit(monkeypatch, tmp_path, kyt, status
         version=0,
         token_id_hex=TOKEN_ID_HEX,
         deposit_id_hex=DEPOSIT_ID_HEX,
-        incoming_txes=[incoming_tx],
+        incoming_txes=incoming_txes,
     )
     engine._save_scan(TOKEN_ID_HEX, finished.deposit_address, 7, finished=finished)
 
@@ -505,7 +516,8 @@ def test_deposit_status_of_a_finished_deposit(monkeypatch, tmp_path, kyt, status
     body = response.json()
     assert body["status"] == status
     assert body["deposit_id"] == DEPOSIT_ID_HEX
-    assert body["incoming_txes"] == [{**incoming_tx, "amount": "50000000"}]
+    assert body["amount"] == amount
+    assert body["incoming_txes"] == [{**t, "amount": str(t["amount"])} for t in incoming_txes]
 
 
 def test_deposit_status_hides_another_users_credit(monkeypatch, tmp_path) -> None:

@@ -207,7 +207,7 @@ class DepositProcessor:
     def get_deposit_status(self, deposit_id_hex: str, beneficiary: str) -> Dict | None:
         """Get current status of a deposit from the persisted sweep record.
 
-        Returns None if deposit_id is unknown (caller should check on-chain).
+        Returns None if there is no such record.
         """
         record = self._sweep.get_record_by_deposit_id(deposit_id_hex)
         if record is None:
@@ -248,13 +248,16 @@ class DepositProcessor:
         finished = self._sweep.get_finished_deposit(deposit_id_hex, beneficiary)
         if finished is None:
             return None
+        txes = finished["incoming_txes"]
         status = {
             "status": "credited",
             "deposit_id": deposit_id_hex,
-            "incoming_txes": [{**t, "amount": str(t["amount"])} for t in finished["incoming_txes"]],
+            "incoming_txes": [{**t, "amount": str(t["amount"])} for t in txes],
         }
-        kyt = {t.get("kyt") for t in finished["incoming_txes"]}
-        if kyt and kyt <= {KytVerdict.FLAGGED, KytVerdict.REVIEW}:
+        credited = [t for t in txes if t.get("kyt") not in (KytVerdict.FLAGGED, KytVerdict.REVIEW)]
+        if credited:
+            status["amount"] = str(sum(t["amount"] for t in credited))
+        elif txes:
             status.update(status="error", detail="No transfer passed KYT")
         return status
 
