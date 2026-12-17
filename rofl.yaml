@@ -62,7 +62,7 @@ deployments:
     app_id: rofl1qz20hu6qztr665w0t4d6y75fys6nq0j3xg24y0ey
     network: testnet
     paratime: sapphire
-    admin: easy
+    admin: 0xD17a67Ba1AAEDB6AA9B9A0c7ffb1020c951630F0
     oci_repository: rofl.sh/68e77c16-1772-4704-a61e-46b5b0d40329:1787056637
     artifacts:
       container:
@@ -80,7 +80,7 @@ deployments:
         - id: HrmgPQNWyy9pnt7g4aTJttaWRg+iI/JPOpI9X971GCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
         - id: zHfMCzeB4Kp3/BNGNEPVuhn88nY0A49MJem2ys//JbMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
       endorsements:
-        - any: {}
+        - provider_instance_admin: oasis1qpsmn7u78k9gm6jyra6zm2lu0n949pztgqpxss4n
       fees: endorsing_node
       max_expiration: 3
     secrets:
