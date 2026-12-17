@@ -853,14 +853,6 @@ class AccountingContractService:
         fn = self.contract.functions.setTokenInfo((token_type, bytes(data)))
         return await self._submit(fn._encode_transaction_data())
 
-    async def is_deposit_processed(self, deposit_id: bytes) -> bool:
-        """Check if a deposit has already been processed on-chain.
-
-        Used for idempotency: /deposits/check pre-checks this before sweeping.
-        """
-        contract = self._get_reader_contract()
-        return await contract.functions.processedDeposits(deposit_id).call()
-
     async def is_token_registered(self, token_id: bytes) -> bool:
         """Check if a token is registered on-chain.
 

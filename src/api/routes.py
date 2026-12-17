@@ -530,7 +530,7 @@ async def get_deposit_status(
     """Poll deposit status by deposit_id.
 
     Returns credited/pending/error based on sweep state.
-    Falls through to on-chain check when no in-memory record exists.
+    Credited can be partial: amount is the sum of the transfers that passed KYT.
     """
     key = _normalise_hex(deposit_id)
     try:

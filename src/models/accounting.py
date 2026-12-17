@@ -609,7 +609,7 @@ class DepositCheckRequest(BaseModel):
     """Request to claim funds that arrived at the caller's deposit address.
 
     ``token_id`` names the asset to claim; without it every registered asset is
-    checked. Everything at the deposit address is swept, and credited once the sweep is final.
+    checked. Only transfers that pass KYT are swept, and credited once the sweep is final.
     """
 
     token_id: Optional[str] = Field(
@@ -643,12 +643,20 @@ class DepositFinalityProgress(BaseModel):
 
 
 class DepositIncomingTx(BaseModel):
-    """A transfer to the deposit address that a sweep moves."""
+    """A transfer to the deposit address that a sweep claimed."""
 
     tx_hash: str
     from_address: str
     amount: str
     block: int
+    kyt: Literal["clean", "flagged", "review", "pending"] | None = Field(
+        default=None,
+        description=(
+            "KYT verdict: null until the tx is sent to KYT, pending until KYT decides. Only "
+            "clean transactions are swept; flagged and review ones stay at the deposit address "
+            "for an emergency withdraw."
+        ),
+    )
 
 
 class DepositCheckResponse(BaseModel):
@@ -662,8 +670,8 @@ class DepositCheckResponse(BaseModel):
     incoming_txes: list[DepositIncomingTx] = Field(
         default_factory=list,
         description=(
-            "Source chain transactions the sweep covered, adding up to amount. Stored inside "
-            "ROFL storage once the deposit was credited."
+            "Source chain transactions the deposit claimed; the clean ones add up to amount. "
+            "Stored inside ROFL storage once the deposit was credited or no tx passed KYT."
         ),
     )
     finality: DepositFinalityProgress | None = Field(

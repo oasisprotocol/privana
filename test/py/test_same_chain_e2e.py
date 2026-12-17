@@ -199,7 +199,6 @@ def injected_chain(monkeypatch, same_chain_config) -> ChainConfig:
 def mock_accounting() -> AsyncMock:
     svc = AsyncMock()
     svc.get_deposit_address = AsyncMock(return_value=DEPOSIT_ADDRESS)
-    svc.is_deposit_processed = AsyncMock(return_value=False)
     svc.get_gas_tank_address = AsyncMock(return_value=GAS_TANK_ADDRESS)
     svc.generate_gas_funding_tx = AsyncMock(return_value=GAS_FUNDING_TX)
     svc.generate_sweep_native = AsyncMock(return_value=SWEEP_TX)

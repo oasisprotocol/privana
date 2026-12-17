@@ -283,7 +283,7 @@
         "type": "object"
       },
       "DepositCheckRequest": {
-        "description": "Request to claim funds that arrived at the caller's deposit address.\n\n``token_id`` names the asset to claim; without it every registered asset is\nchecked. Everything at the deposit address is swept, and credited once the sweep is final.",
+        "description": "Request to claim funds that arrived at the caller's deposit address.\n\n``token_id`` names the asset to claim; without it every registered asset is\nchecked. Only transfers that pass KYT are swept, and credited once the sweep is final.",
         "properties": {
           "token_id": {
             "anyOf": [
@@ -355,7 +355,7 @@
             "description": "Pending deposits only, from GET /deposits/status. Null until the sweep tx is signed, or when the chain can't be read."
           },
           "incoming_txes": {
-            "description": "Source chain transactions the sweep covered, adding up to amount. Stored inside ROFL storage once the deposit was credited.",
+            "description": "Source chain transactions the deposit claimed; the clean ones add up to amount. Stored inside ROFL storage once the deposit was credited or no tx passed KYT.",
             "items": {
               "$ref": "#/components/schemas/DepositIncomingTx"
             },
@@ -412,7 +412,7 @@
         "type": "object"
       },
       "DepositIncomingTx": {
-        "description": "A transfer to the deposit address that a sweep moves.",
+        "description": "A transfer to the deposit address that a sweep claimed.",
         "properties": {
           "amount": {
             "title": "Amount",
@@ -425,6 +425,24 @@
           "from_address": {
             "title": "From Address",
             "type": "string"
+          },
+          "kyt": {
+            "anyOf": [
+              {
+                "enum": [
+                  "clean",
+                  "flagged",
+                  "review",
+                  "pending"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "KYT verdict: null until the tx is sent to KYT, pending until KYT decides. Only clean transactions are swept; flagged and review ones stay at the deposit address for an emergency withdraw.",
+            "title": "Kyt"
           },
           "tx_hash": {
             "title": "Tx Hash",
@@ -3150,7 +3168,7 @@
     },
     "/v1/accounting/deposits/status/{deposit_id}": {
       "get": {
-        "description": "Poll deposit status by deposit_id.\n\nReturns credited/pending/error based on sweep state.\nFalls through to on-chain check when no in-memory record exists.",
+        "description": "Poll deposit status by deposit_id.\n\nReturns credited/pending/error based on sweep state.\nCredited can be partial: amount is the sum of the transfers that passed KYT.",
         "operationId": "get_deposit_status_v1_accounting_deposits_status__deposit_id__get",
         "parameters": [
           {

@@ -712,6 +712,9 @@ def _scheduled(deposit_id: bytes) -> SweepRecord:
         amount=10**18,  # the fake chain's native deposit
         token_id_hex="0x" + "11" * 32,
         deposit_id_hex="0x" + deposit_id.hex(),
+        incoming_txes=[
+            {"tx_hash": "0x" + "ee" * 32, "from_address": "0x" + "cc" * 20, "amount": 10**18}
+        ],
     )
 
 

@@ -24,6 +24,7 @@ from web3 import Web3
 
 import src.services.gas_tank as gas_tank
 import src.services.rpc_identity as rpc_identity
+from src.clients.kyt import KytVerdict
 from src.clients.rofl import TransactionRevertedError
 from src.config.chain_config import (
     GAS_FUNDING_AMOUNT_WEI,
@@ -52,6 +53,7 @@ def _settings(monkeypatch):
         token_infos={"0x" + "11" * 32: {"min_deposit": 0}, "0x" + "22" * 32: {"min_deposit": 0}},
     )
     monkeypatch.setattr("src.services.sweep_engine.load_settings", lambda: settings)
+    return settings
 
 
 @pytest.fixture(autouse=True)
@@ -86,8 +88,11 @@ def engine(state_dir, mock_accounting):
     )
 
 
-def _plan(engine, token_address=None, amount=10**6):
-    """Save the record claim_balance() leaves: a scheduled sweep of ``amount``."""
+def _plan(engine, token_address=None, amount=None):
+    """Save the record claim_balance() leaves: a scheduled sweep of ``amount``, by default
+    above the native dust limit."""
+    if amount is None:
+        amount = 10**6 if token_address else 10**17
     engine._save_record(
         SweepRecord(
             deposit_address="0x" + "aa" * 20,
@@ -100,6 +105,9 @@ def _plan(engine, token_address=None, amount=10**6):
             token_id_hex="0x" + "11" * 32,
             token_address=token_address,
             deposit_id_hex="0x" + "22" * 32,
+            incoming_txes=[
+                {"tx_hash": "0x" + "ee" * 32, "from_address": "0x" + "cc" * 20, "amount": amount}
+            ],
         )
     )
 
@@ -618,8 +626,9 @@ async def test_claim_reschedules_a_record_that_failed_before_broadcast(engine):
         retry = await engine.claim_balance(**args)
 
         assert retry.status is BalanceClaimStatus.STARTED
-        assert retry.record.deposit_id_hex != failed.deposit_id_hex
-        assert engine.get_record_by_deposit_id(failed.deposit_id_hex) is None
+        # Saved over the failed one: a crash never leaves two records of the same transfers.
+        assert retry.record.deposit_id_hex == failed.deposit_id_hex
+        assert [r.error for r in engine._records()] == [None]
 
         # Once a sweep tx may exist the record is kept for recovery.
         retry.record.error, retry.record.sweep_tx_hash = "timed out", "0x" + "dd" * 32
@@ -805,7 +814,7 @@ async def test_sweep_waiting_for_the_lock_skips_a_record_settled_meanwhile(engin
     lock = engine._get_address_lock("0x" + "aa" * 20, 84532)
     await lock.acquire()  # the live sweep
     stale_pass = asyncio.create_task(engine.sweep(b"\x22" * 32))
-    await asyncio.sleep(0)
+    await settle()
     engine.cleanup_record("0x" + "22" * 32)  # the live sweep settled and cleaned up
     lock.release()
     await stale_pass
@@ -1235,9 +1244,9 @@ async def test_credited_transfers_are_never_claimed_again(engine, mock_accountin
     assert second.record.amount == 5 * 10**6
     # The record is gone, the scan file still maps the deposit to its incoming txes.
     assert engine.get_record_by_deposit_id(first.deposit_id_hex) is None
-    entry = engine.get_credited_deposit(first.deposit_id_hex, first.beneficiary)
-    assert entry["incoming_txes"] == first.incoming_txes
-    assert engine.get_credited_deposit(first.deposit_id_hex, "0x" + "ee" * 20) is None
+    entry = engine.get_finished_deposit(first.deposit_id_hex, first.beneficiary)
+    assert entry["incoming_txes"] == [{**t, "kyt": "clean"} for t in first.incoming_txes]
+    assert engine.get_finished_deposit(first.deposit_id_hex, "0x" + "ee" * 20) is None
     # Both deposits are found by an incoming tx hash: credited from the scan file, in flight
     # from the record. Not for another beneficiary.
     for claimed in (first, second.record):
@@ -1380,6 +1389,11 @@ async def test_one_tx_funding_an_address_twice_is_one_deposit_of_both_transfers(
     ]
 
 
+def _tx_hash(n: int) -> str:
+    """Hash of the fake chain's n-th logged transfer: 1 and 2 are the starting deposits."""
+    return "0x" + f"{n:064x}"
+
+
 async def _sweep_until_credited(engine, chain, record):
     task = asyncio.create_task(engine.sweep(_id_bytes(record)))
     await settle()
@@ -1411,6 +1425,23 @@ async def test_a_withdrawn_deposit_is_not_claimed_against_funds_held_at_the_addr
     _withdraw(chain, 50 * 10**6, chain.head + 2)
     await chain.advance(chain.head + 2 + FINALITY_DEPTH)
 
+    assert (await _claim(engine, "erc20")).status is BalanceClaimStatus.NONE
+
+
+@pytest.mark.asyncio
+async def test_only_clean_txes_are_swept_and_held_ones_are_never_claimed_again(
+    engine, mock_accounting, chain, kyt_provider
+):
+    chain.deposit(5 * 10**6, native=False, block=2)
+    kyt_provider.verdicts[_tx_hash(3)] = KytVerdict.FLAGGED
+
+    claim = await _claim(engine, "erc20")
+    await _sweep_until_credited(engine, chain, claim.record)
+
+    assert _signed(mock_accounting, "erc20")["amount"] == 1000 * 10**6
+    assert _credits(mock_accounting) == [(_id_bytes(claim.record), 1000 * 10**6)]
+    entry = engine.get_finished_deposit(claim.record.deposit_id_hex, claim.record.beneficiary)
+    assert [t["kyt"] for t in entry["incoming_txes"]] == ["clean", "flagged"]
     assert (await _claim(engine, "erc20")).status is BalanceClaimStatus.NONE
 
 
@@ -1461,3 +1492,252 @@ async def test_a_zero_value_transfer_out_is_not_a_withdraw(engine, chain):
     claim = await _claim(engine, "native")
 
     assert [t["amount"] for t in claim.record.incoming_txes] == [10**17]
+
+
+@pytest.mark.asyncio
+async def test_a_deposit_waiting_on_kyt_takes_in_later_transfers_and_passes_on_pending_ones(
+    engine, mock_accounting, chain, kyt_provider
+):
+    """KYT may take minutes, or much longer: nothing is funded while no tx is clean,
+    a later transfer joins the waiting deposit instead of waiting behind it, and once one is
+    clean it is swept while the pending one becomes a deposit of its own that recovery
+    drives."""
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.PENDING
+    claim = await _claim(engine, "erc20")
+    await engine.sweep(_id_bytes(claim.record))
+    mock_accounting.generate_gas_funding_tx.assert_not_called()
+
+    chain.deposit(5 * 10**6, native=False, block=START_HEAD + 1)
+    await chain.advance(START_HEAD + 1 + FINALITY_DEPTH)
+    joined = await _claim(engine, "erc20")
+    assert joined.record.deposit_id_hex == claim.record.deposit_id_hex
+    assert [t["tx_hash"] for t in joined.record.incoming_txes] == [_tx_hash(2), _tx_hash(3)]
+
+    await _sweep_until_credited(engine, chain, joined.record)
+    assert _credits(mock_accounting) == [(_id_bytes(claim.record), 5 * 10**6)]
+
+    (successor,) = engine._records()
+    assert [t["tx_hash"] for t in successor.incoming_txes] == [_tx_hash(2)]
+    assert engine.get_deposit_ids_by_tx_hash(_tx_hash(2), successor.beneficiary) == [
+        successor.deposit_id_hex
+    ]
+
+    # A later transfer joins the successor; its pending tx, behind the cursor, stays in it.
+    chain.deposit(7 * 10**6, native=False, block=chain.head - FINALITY_DEPTH + 1)
+    await chain.advance(chain.head + 1)
+    joined = await _claim(engine, "erc20")
+    assert joined.record.deposit_id_hex == successor.deposit_id_hex
+    later = chain.transfers[-1]["hash"]
+    assert [t["tx_hash"] for t in joined.record.incoming_txes] == [_tx_hash(2), later]
+    kyt_provider.verdicts[later] = KytVerdict.PENDING
+    (successor,) = engine._records()
+
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.CLEAN
+    await _sweep_until_credited(engine, chain, successor)
+    assert _credits(mock_accounting)[-1] == (_id_bytes(successor), 1000 * 10**6)
+
+
+@pytest.mark.asyncio
+async def test_with_every_tx_held_nothing_is_funded_and_a_later_deposit_is_claimed_alone(
+    engine, mock_accounting, chain, kyt_provider
+):
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.REVIEW
+    claim = await _claim(engine, "erc20")
+
+    await engine.sweep(_id_bytes(claim.record))
+
+    mock_accounting.generate_gas_funding_tx.assert_not_called()
+    mock_accounting.credit_deposit.assert_not_called()
+    assert engine.get_record_by_deposit_id(claim.record.deposit_id_hex) is None
+    entry = engine.get_finished_deposit(claim.record.deposit_id_hex, claim.record.beneficiary)
+    assert [t["kyt"] for t in entry["incoming_txes"]] == ["review"]
+
+    chain.deposit(3 * 10**6, native=False, block=START_HEAD + 1)
+    await chain.advance(START_HEAD + 1 + FINALITY_DEPTH)
+    again = await _claim(engine, "erc20")
+    assert [t["amount"] for t in again.record.incoming_txes] == [3 * 10**6]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exempt", [False, True], ids=["below the minimum", "exempt"])
+async def test_each_tx_must_meet_the_minimum_to_be_claimed(
+    engine, mock_accounting, chain, kyt_provider, _settings, exempt
+):
+    """A tx below the minimum is never claimed or screened, even next to a bigger one: it
+    stays at the address for an emergency withdraw."""
+    _settings.token_infos[ERC20_TOKEN]["min_deposit"] = 10 * 10**6
+    if exempt:
+        _settings.limit_exempt_accounts = (Web3.to_checksum_address("0x" + "bb" * 20),)
+    chain.deposit(10**6, native=False, block=2)
+    claim = await _claim(engine, "erc20")
+
+    await _sweep_until_credited(engine, chain, claim.record)
+
+    claimed = [_tx_hash(2), _tx_hash(3)] if exempt else [_tx_hash(2)]
+    assert [t["tx_hash"] for t in claim.record.incoming_txes] == claimed
+    assert kyt_provider.asked == claimed
+    amount = 1001 * 10**6 if exempt else 1000 * 10**6
+    assert _credits(mock_accounting) == [(_id_bytes(claim.record), amount)]
+
+
+@pytest.mark.asyncio
+async def test_a_claim_never_replaces_a_record_a_task_is_driving(engine, chain, kyt_provider):
+    """A driver waiting on KYT saves its record back after: a replacement under it would
+    leave two records sweeping the same transfers."""
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.PENDING
+    claim = await _claim(engine, "erc20")
+    engine.persist_error(claim.record.deposit_id_hex, "RPC timeout")
+    chain.deposit(5 * 10**6, native=False, block=START_HEAD + 1)
+    await chain.advance(START_HEAD + 1 + FINALITY_DEPTH)
+
+    async with engine._get_deposit_id_lock(claim.record.deposit_id_hex):
+        again = await _claim(engine, "erc20")
+
+    assert again.status is BalanceClaimStatus.IN_FLIGHT
+    assert [r.deposit_id_hex for r in engine._records()] == [claim.record.deposit_id_hex]
+
+
+def test_only_txes_kyt_is_deciding_pass_to_one_successor(engine):
+    """A tx swept before KYT existed has no verdict and must never be swept again. A crash
+    before the credited record is deleted saves the same successor again, not a second one."""
+    _plan(engine)
+    record = engine.get_record_by_deposit_id("0x" + "22" * 32)
+    tx = {"from_address": "0x" + "cc" * 20, "amount": 10**17, "block": 1}
+    record.incoming_txes = [
+        {**tx, "tx_hash": "0x" + "01" * 32},  # swept before KYT
+        {**tx, "tx_hash": "0x" + "02" * 32, "kyt": "clean"},
+        {**tx, "tx_hash": "0x" + "03" * 32, "kyt": "pending"},
+    ]
+
+    engine._save_pending_as_successor(record)
+    successor = next(r for r in engine._records() if r.deposit_id_hex != record.deposit_id_hex)
+    engine.persist_error(successor.deposit_id_hex, "RPC timeout")  # progress since
+    engine._save_pending_as_successor(record)
+    engine._delete_record(record.deposit_id_hex)
+
+    (kept,) = engine._records()
+    assert [t["tx_hash"] for t in kept.incoming_txes] == ["0x" + "03" * 32]
+    assert kept.error == "RPC timeout"
+
+
+def test_a_finished_successor_is_not_saved_again(engine):
+    """After a crash recovery drives a credited deposit and its successor: one KYT flagged
+    meanwhile must not come back as pending."""
+    _plan(engine)
+    record = engine.get_record_by_deposit_id("0x" + "22" * 32)
+    tx = {"tx_hash": "0x" + "03" * 32, "from_address": "0x" + "cc" * 20, "amount": 1, "block": 1}
+    record.incoming_txes = [{**tx, "kyt": "pending"}]
+    engine._save_pending_as_successor(record)
+    successor = next(r for r in engine._records() if r.deposit_id_hex != record.deposit_id_hex)
+    successor.incoming_txes[0]["kyt"] = "flagged"
+    engine._save_scan(successor.token_id_hex, successor.deposit_address, None, finished=successor)
+    engine._delete_record(successor.deposit_id_hex)
+
+    engine._save_pending_as_successor(record)
+
+    assert engine.get_record_by_deposit_id(successor.deposit_id_hex) is None
+
+
+@pytest.mark.asyncio
+async def test_a_successors_sweep_does_not_make_the_one_before_it_a_withdraw(
+    engine, chain, kyt_provider
+):
+    """A transfer that landed between the claim and the first sweep is still credited after the
+    successor was swept too."""
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.PENDING
+    chain.deposit(5 * 10**6, native=False, block=2)
+    parent = (await _claim(engine, "erc20")).record
+    chain.deposit(7 * 10**6, native=False, block=parent.scanned_to_block + 1)
+    await _sweep_until_credited(engine, chain, parent)
+    (successor,) = engine._records()
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.CLEAN
+    await _sweep_until_credited(engine, chain, successor)
+    await chain.advance(chain.head + FINALITY_DEPTH)
+
+    claim = await _claim(engine, "erc20")
+
+    assert claim.status is BalanceClaimStatus.STARTED
+    assert [t["amount"] for t in claim.record.incoming_txes] == [7 * 10**6]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ["error", "missing"])
+async def test_no_answer_from_kyt_is_never_clean(
+    engine, mock_accounting, chain, kyt_provider, answer
+):
+    """The KYT service down, or a tx left out of its answer: nothing is swept."""
+    claim = await _claim(engine, "erc20")
+    if answer == "error":
+        kyt_provider.verdicts[_tx_hash(2)] = OSError("service down")
+    else:
+        kyt_provider.verdicts[_tx_hash(2)] = None  # left out
+
+    await engine.sweep(_id_bytes(claim.record))
+
+    mock_accounting.generate_gas_funding_tx.assert_not_called()
+    saved = engine.get_record_by_deposit_id(claim.record.deposit_id_hex)
+    assert saved.incoming_txes[0].get("kyt") in (None, "pending")
+
+
+@pytest.mark.asyncio
+async def test_a_withdraw_drops_the_pending_tx_a_credited_deposit_passed_on(
+    engine, mock_accounting, chain, kyt_provider
+):
+    """The user emergency-withdraws the tx KYT is still deciding: a later claim doesn't take
+    it along, though it lies behind the cursor."""
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.PENDING
+    chain.deposit(5 * 10**6, native=False, block=2)
+    claim = await _claim(engine, "erc20")
+    await _sweep_until_credited(engine, chain, claim.record)  # tx 3 credited, tx 2 passed on
+
+    _withdraw(chain, 1000 * 10**6, chain.head + 1)
+    chain.deposit(7 * 10**6, native=False, block=chain.head + 2)
+    await chain.advance(chain.head + 2 + FINALITY_DEPTH)
+    joined = await _claim(engine, "erc20")
+
+    assert [t["amount"] for t in joined.record.incoming_txes] == [7 * 10**6]
+
+
+@pytest.mark.asyncio
+async def test_a_withdraw_drops_the_pending_tx_of_the_first_deposit(engine, chain, kyt_provider):
+    """With no deposit finished yet, the claim starts after the withdraw: the tx KYT is still
+    deciding was withdrawn, so it must not be swept out of other funds at the address."""
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.PENDING
+    claim = await _claim(engine, "erc20")
+    await engine.sweep(_id_bytes(claim.record))  # waits on KYT
+    chain.token += 1000 * 10**6  # never claimed, like transfers below the minimum
+
+    _withdraw(chain, 1000 * 10**6, chain.head + 1)
+    chain.deposit(7 * 10**6, native=False, block=chain.head + 2)
+    await chain.advance(chain.head + 2 + FINALITY_DEPTH)
+    joined = await _claim(engine, "erc20")
+
+    assert [t["amount"] for t in joined.record.incoming_txes] == [7 * 10**6]
+
+
+@pytest.mark.asyncio
+async def test_a_claim_that_stops_early_keeps_the_record_it_would_replace(engine, chain):
+    """A failed record is deleted only once its replacement is saved: a claim that finds funds
+    missing leaves it as it is."""
+    claim = await _claim(engine, "erc20")
+    engine.persist_error(claim.record.deposit_id_hex, "RPC timeout")
+    chain.token -= 1  # funds missing that no withdraw explains
+
+    assert (await _claim(engine, "erc20")).status is BalanceClaimStatus.NONE
+    assert [r.deposit_id_hex for r in engine._records()] == [claim.record.deposit_id_hex]
+
+
+@pytest.mark.asyncio
+async def test_a_clean_tx_is_swept_while_the_kyt_service_is_down(
+    engine, mock_accounting, chain, kyt_provider
+):
+    chain.deposit(5 * 10**6, native=False, block=2)
+    claim = await _claim(engine, "erc20")
+    record = engine.get_record_by_deposit_id(claim.record.deposit_id_hex)
+    record.incoming_txes[0]["kyt"] = "clean"  # decided on an earlier pass
+    engine._save_record(record)
+    kyt_provider.verdicts[_tx_hash(3)] = OSError("service down")
+
+    await _sweep_until_credited(engine, chain, record)
+
+    assert _credits(mock_accounting) == [(_id_bytes(record), 1000 * 10**6)]

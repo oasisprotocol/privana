@@ -126,24 +126,26 @@ The deposit path is **address-based**: the contract derives a per-user address (
 3. POST /deposits/check             → {token_id}  (optional: omit to check every configured token)
                                       returns the in-flight deposits as a list: 202 with
                                       status="pending" entries, or 200 with an empty list
-4. GET /deposits/status/{deposit_id}  → poll until status="credited"
+4. GET /deposits/status/{deposit_id}  → poll while status="pending"
 ```
 
 **Deposits are claimed by transfer.** `POST /deposits/check` with the `token_id` of a
 registered token — sweeps the transfers of that asset to the deposit address since the last credited
-sweep, once they are `finality_depth` blocks deep, and credits their sum once the sweep transaction has
+sweep, once they are `finality_depth` blocks deep, and credits the sum of those that pass KYT once the sweep transaction has
 reached finality; no tx hash, no amount. Without `token_id` every configured asset is
 checked. Each transfer is swept once. Because nothing about the
 deposit has to be known, a client can call it when the user logs in and again periodically.
 
 The response is a list of the in-flight deposits, each with `status="pending"`, a
-`deposit_id`, the `amount`, the `token_id` and the `incoming_txes` that add up to the amount
+`deposit_id`, the `amount`, the `token_id` and the `incoming_txes` it claimed
 (`tx_hash`, `from_address`, `amount`, `block`).
 
 - `202`: the list is not empty — a sweep was started, or the one already in flight is
   reported (repeated claims never start a second sweep).
-- `200` with `[]`: nothing in flight — no new final transfers, less than the chain's minimum
-  deposit, or another sweep holds the address right now (check again shortly).
+- `200` with `[]`: nothing in flight — no new final transfer of at least the minimum deposit,
+  or another sweep holds the address right now (check again shortly). A transfer below the
+  minimum is never claimed, even next to bigger ones: it stays at the address for an emergency
+  withdraw.
 
 A check without `token_id` reads all balances and starts one sweep per asset that
 has something to claim; an address runs its sweeps one after another. Poll
@@ -151,6 +153,16 @@ has something to claim; an address runs its sweeps one after another. Poll
 `incoming_txes` in the response while the ROFL's storage has them; otherwise the list is empty.
 A client can get deposit id at later time from `GET /deposits/by-tx/{tx_hash}`: the ids of the
 caller's deposits, in flight or credited, provided incoming tx (one tx can trigger several deposits).
+Each incoming tx gets a KYT verdict (`kyt`: null until it is sent to KYT, `pending` until KYT
+decides) before anything is swept. As soon as one is `clean`, the clean ones are swept; a
+`pending` one then moves to the next deposit. While none is `clean`, later transfers join the
+waiting deposit.
+Only `clean` ones are swept and credited; `flagged` and `review` ones stay at the deposit
+address for an emergency withdraw. A deposit with no `clean` tx ends as `error`.
+
+`credited` doesn't mean every claimed transfer was credited: `amount` is what was, and the `kyt` of
+each incoming tx tells which were not. A transfer that moved to the next deposit is no longer in
+`incoming_txes`; find its new deposit id with `GET /deposits/by-tx/{tx_hash}`.
 
 Native sweeps are paid for by the operator: gas is funded to the deposit address for each claim,
 and whatever it leaves behind stays at the address and is never credited.
@@ -159,8 +171,8 @@ Behavior notes:
 
 - `POST /deposits/check` is **idempotent**.
 - Sweeps run as background tasks. The processor returns within ~2-3s. Don't block on the response — poll `GET /deposits/status/{deposit_id}`.
-- The status endpoint first consults an in-memory record (sweep in progress / failed) and then falls through to an on-chain `isDepositProcessed` check. Records survive restarts via JSON persistence (see `src/README.md`).
-- A `pending` status response carries `finality: {confirmations, required}` once the sweep tx is signed, so clients can show progress or estimate the remaining wait. `confirmations` is 0-based: the latest block minus the block the sweep tx is mined in, so 0 means it is in the head block (or not mined yet). Reaching `required` means the sweep tx is final, not that the credit has landed: the status stays `pending` until the credit transaction lands, so keep polling until `credited`. `finality` is null while the sweep is being prepared, or when the chain can't be read.
+- The status endpoint reads the deposit's local record (sweep in progress / failed), then the finished deposits kept in the ROFL's storage. An unknown id returns `404`. Both survive restarts via JSON persistence (see `src/README.md`).
+- A `pending` status response carries `finality: {confirmations, required}` once the sweep tx is signed, so clients can show progress or estimate the remaining wait. `confirmations` is 0-based: the latest block minus the block the sweep tx is mined in, so 0 means it is in the head block (or not mined yet). Reaching `required` means the sweep tx is final, not that the credit has landed: the status stays `pending` until the credit transaction lands, so keep polling while `pending`. `finality` is null while the sweep is being prepared, or when the chain can't be read.
 - The `min_deposit` field of the address response maps tokenId to the minimum deposit in base units; a token not listed has no minimum. Clients should use it to gate the UI.
 - Deposits from accounts in `LIMIT_EXEMPT_ACCOUNTS` (the swap LP) skip the minimum, so swap outputs and refunds of any size are credited.
 
@@ -177,7 +189,7 @@ The fiat on-ramp reuses the existing deposit path. The configured provider deliv
 5. GET /onramp/pending             → bounded provider read; optional exact signed-intent
                                      values recover known purchases after a provider switch
 6. POST /deposits/check            → verify the matching on-chain transfer, sweep, credit
-7. GET /deposits/status/{id}       → poll until status="credited"
+7. GET /deposits/status/{id}       → poll while status="pending"
 ```
 
 | Endpoint | Auth | Purpose |
