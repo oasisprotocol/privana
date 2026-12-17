@@ -3168,7 +3168,7 @@
     },
     "/v1/accounting/deposits/status/{deposit_id}": {
       "get": {
-        "description": "Poll deposit status by deposit_id.\n\nReturns credited/pending/error based on sweep state.\nFalls through to on-chain check when no in-memory record exists.",
+        "description": "Poll deposit status by deposit_id.\n\nReturns credited/pending/error based on sweep state.\nCredited can be partial: amount is the sum of the transfers that passed KYT.",
         "operationId": "get_deposit_status_v1_accounting_deposits_status__deposit_id__get",
         "parameters": [
           {
