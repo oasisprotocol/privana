@@ -1699,6 +1699,23 @@ async def test_a_withdraw_drops_the_pending_tx_a_credited_deposit_passed_on(
 
 
 @pytest.mark.asyncio
+async def test_a_withdraw_drops_the_pending_tx_of_the_first_deposit(engine, chain, kyt_provider):
+    """With no deposit finished yet, the claim starts after the withdraw: the tx KYT is still
+    deciding was withdrawn, so it must not be swept out of other funds at the address."""
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.PENDING
+    claim = await _claim(engine, "erc20")
+    await engine.sweep(_id_bytes(claim.record))  # waits on KYT
+    chain.token += 1000 * 10**6  # never claimed, like transfers below the minimum
+
+    _withdraw(chain, 1000 * 10**6, chain.head + 1)
+    chain.deposit(7 * 10**6, native=False, block=chain.head + 2)
+    await chain.advance(chain.head + 2 + FINALITY_DEPTH)
+    joined = await _claim(engine, "erc20")
+
+    assert [t["amount"] for t in joined.record.incoming_txes] == [7 * 10**6]
+
+
+@pytest.mark.asyncio
 async def test_a_claim_that_stops_early_keeps_the_record_it_would_replace(engine, chain):
     """A failed record is deleted only once its replacement is saved: a claim that finds funds
     missing leaves it as it is."""

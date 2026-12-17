@@ -659,6 +659,7 @@ class SweepEngine:
         to_block = await w3.eth.get_block_number() - get_finality_depth(chain_id)
         scan = self._load_scan(token_id_hex, deposit_address)
         scanned = scan.get("scanned_to_block")
+        sent: list[dict] = []
         if scanned is None:
             # No scan file (first claim or storage was lost): start after the address's last
             # outgoing transfer.
@@ -673,7 +674,8 @@ class SweepEngine:
         incoming_txes = await self._collect_incoming_txes(
             w3, chain_id, deposit_address, token_address, from_block, to_block
         )
-        withdraws = await self._collect_outgoing_txes(
+        # With no scan file, a tx an unfinished deposit claimed may have left in ``sent``.
+        withdraws = sent + await self._collect_outgoing_txes(
             w3,
             chain_id,
             deposit_address,
