@@ -131,13 +131,13 @@ The deposit path is **address-based**: the contract derives a per-user address (
 
 **Deposits are claimed by transfer.** `POST /deposits/check` with the `token_id` of a
 registered token — sweeps the transfers of that asset to the deposit address since the last credited
-sweep, once they are `finality_depth` blocks deep, and credits their sum once the sweep transaction has
+sweep, once they are `finality_depth` blocks deep, and credits the sum of those that pass KYT once the sweep transaction has
 reached finality; no tx hash, no amount. Without `token_id` every configured asset is
 checked. Each transfer is swept once. Because nothing about the
 deposit has to be known, a client can call it when the user logs in and again periodically.
 
 The response is a list of the in-flight deposits, each with `status="pending"`, a
-`deposit_id`, the `amount`, the `token_id` and the `incoming_txes` that add up to the amount
+`deposit_id`, the `amount`, the `token_id` and the `incoming_txes` it claimed
 (`tx_hash`, `from_address`, `amount`, `block`).
 
 - `202`: the list is not empty — a sweep was started, or the one already in flight is

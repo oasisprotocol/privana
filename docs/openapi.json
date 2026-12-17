@@ -283,7 +283,7 @@
         "type": "object"
       },
       "DepositCheckRequest": {
-        "description": "Request to claim funds that arrived at the caller's deposit address.\n\n``token_id`` names the asset to claim; without it every registered asset is\nchecked. Everything at the deposit address is swept, and credited once the sweep is final.",
+        "description": "Request to claim funds that arrived at the caller's deposit address.\n\n``token_id`` names the asset to claim; without it every registered asset is\nchecked. Only transfers that pass KYT are swept, and credited once the sweep is final.",
         "properties": {
           "token_id": {
             "anyOf": [

@@ -609,7 +609,7 @@ class DepositCheckRequest(BaseModel):
     """Request to claim funds that arrived at the caller's deposit address.
 
     ``token_id`` names the asset to claim; without it every registered asset is
-    checked. Everything at the deposit address is swept, and credited once the sweep is final.
+    checked. Only transfers that pass KYT are swept, and credited once the sweep is final.
     """
 
     token_id: Optional[str] = Field(

@@ -108,7 +108,7 @@ class DepositProcessor:
         poll GET /deposits/status/{deposit_id} for completion.
 
         ``token_id`` is the asset to claim; without it every registered asset is
-        checked. The whole balance is claimed.
+        checked. Its new transfers are claimed.
 
         Returns:
             The in-flight deposits found or started, each as a pending status; empty when
