@@ -506,6 +506,7 @@ class SweepEngine:
         if finished is not None:
             deposits[finished.deposit_id_hex.lower()] = {
                 "beneficiary": finished.beneficiary,
+                "token_id": finished.token_id_hex.lower(),
                 "sweep_tx_hash": finished.sweep_tx_hash,
                 "incoming_txes": [
                     t for t in finished.incoming_txes if t.get("kyt") != KytVerdict.PENDING

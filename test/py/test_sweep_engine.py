@@ -405,6 +405,16 @@ async def test_safe_gas_price_edge_signals(engine):
         await engine._get_safe_gas_price(w3, 8453)
 
 
+def test_a_finished_deposit_keeps_its_own_token_id(engine):
+    _plan(engine)
+    record = engine.get_record_by_deposit_id("0x" + "22" * 32)
+    engine._save_scan(record.token_id_hex, record.deposit_address, 7, finished=record)
+
+    entry = engine.get_finished_deposit(record.deposit_id_hex, record.beneficiary)
+
+    assert entry["token_id"] == record.token_id_hex
+
+
 def test_persist_error_skips_record_with_broadcast_sweep_tx(engine):
     """A broadcast sweep tx must never be flagged as terminally errored."""
     deposit_id_hex = "0x" + "dd" * 32
@@ -1246,6 +1256,7 @@ async def test_credited_transfers_are_never_claimed_again(engine, mock_accountin
     assert engine.get_record_by_deposit_id(first.deposit_id_hex) is None
     entry = engine.get_finished_deposit(first.deposit_id_hex, first.beneficiary)
     assert entry["incoming_txes"] == [{**t, "kyt": "clean"} for t in first.incoming_txes]
+    assert entry["token_id"] == first.token_id_hex
     assert engine.get_finished_deposit(first.deposit_id_hex, "0x" + "ee" * 20) is None
     # Both deposits are found by an incoming tx hash: credited from the scan file, in flight
     # from the record. Not for another beneficiary.
