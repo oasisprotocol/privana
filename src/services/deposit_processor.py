@@ -229,9 +229,12 @@ class DepositProcessor:
 
         return self._deposit_response("pending", record)
 
-    def get_deposit_ids_by_tx_hash(self, tx_hash: str, beneficiary: str) -> list[str]:
-        """deposit_ids of the beneficiary's deposits with this incoming tx."""
-        return self._sweep.get_deposit_ids_by_tx_hash(tx_hash, beneficiary)
+    async def get_statuses_by_tx_hash(self, tx_hash: str, beneficiary: str) -> list[Dict]:
+        """The status of each of the beneficiary's deposits, in flight or credited, that the
+        incoming tx funded. One tx can fund several, one per asset."""
+        deposit_ids = self._sweep.get_deposit_ids_by_tx_hash(tx_hash, beneficiary)
+        statuses = await asyncio.gather(*(self.get_status(i, beneficiary) for i in deposit_ids))
+        return [status for status in statuses if status is not None]  # one can vanish meanwhile
 
     async def get_status(self, deposit_id_hex: str, beneficiary: str) -> Dict | None:
         """The local sweep record's status, else of the finished deposit: credited, or an error
@@ -252,6 +255,7 @@ class DepositProcessor:
         status = {
             "status": "credited",
             "deposit_id": deposit_id_hex,
+            "token_id": finished["token_id"],
             "incoming_txes": [{**t, "amount": str(t["amount"])} for t in txes],
         }
         credited = [t for t in txes if t.get("kyt") not in (KytVerdict.FLAGGED, KytVerdict.REVIEW)]
