@@ -79,7 +79,7 @@ POST /auth/token {grant_type=authorization_code, code, code_verifier, …}
 | `POST /deposits/address` | required | `Authorization: Bearer …` or `X-SIWE-Token` |
 | `POST /deposits/check` | required | same |
 | `GET /deposits/status/{id}` | required | same |
-| `GET /deposits/by-tx/{tx_hash}` | required | same |
+| `GET /deposits/status-by-tx/{tx_hash}` | required | same |
 | `POST /funds/withdraw-from-lock` | required | same |
 | `POST /funds/transfer` | required | same |
 | `GET /balances/{token_id}` | required | same |
@@ -151,8 +151,11 @@ A check without `token_id` reads all balances and starts one sweep per asset tha
 has something to claim; an address runs its sweeps one after another. Poll
 `GET /deposits/status/{deposit_id}` for each returned id. A credited deposit keeps its
 `incoming_txes` in the response while the ROFL's storage has them; otherwise the list is empty.
-A client can get deposit id at later time from `GET /deposits/by-tx/{tx_hash}`: the ids of the
-caller's deposits, in flight or credited, provided incoming tx (one tx can trigger several deposits).
+A client can also track an incoming tx by its hash with `GET /deposits/status-by-tx/{tx_hash}`:
+the status of each of the caller's deposits, in flight or credited, that the tx funded, keyed by
+`deposit_id`, each as `GET /deposits/status/{deposit_id}` returns it (one tx can fund several
+deposits, one per asset). The dictionary is empty until the transfer has been claimed by
+`POST /deposits/check`.
 Each incoming tx gets a KYT verdict (`kyt`: null before screening, `pending` until KYT
 decides) before anything is swept. As soon as one is `clean`, the clean ones are swept; a
 `pending` one then moves to the next deposit. While none is `clean`, later transfers join the
@@ -164,7 +167,7 @@ address for an emergency withdraw. A deposit with no `clean` tx ends as `error`.
 
 `credited` doesn't mean every claimed transfer was credited: `amount` is what was, and the `kyt` of
 each incoming tx tells which were not. A transfer that moved to the next deposit is no longer in
-`incoming_txes`; find its new deposit id with `GET /deposits/by-tx/{tx_hash}`.
+`incoming_txes`; find its new deposit with `GET /deposits/status-by-tx/{tx_hash}`.
 
 Native sweeps are paid for by the operator: gas is funded to the deposit address for each claim,
 and whatever it leaves behind stays at the address and is never credited.

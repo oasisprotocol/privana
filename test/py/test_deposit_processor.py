@@ -16,8 +16,9 @@ PRIVATE_READ_AUTH = PrivateReadAuth(token=b"\x00" * 65, user_address="0x" + "bb"
 
 
 @pytest.fixture
-def mock_sweep_engine():
+def mock_sweep_engine(tmp_path):
     engine = AsyncMock()
+    engine._state_dir = tmp_path  # no scan files: nothing has finished
     engine.get_record_by_deposit_id = MagicMock(return_value=None)
     engine.persist_error = MagicMock()
     record = MagicMock(
@@ -274,7 +275,7 @@ async def test_errored_record_with_sweep_tx_hash_preserves_record(processor, moc
     )
 
     assert result["status"] == "pending"
-    status = processor.get_deposit_status(result["deposit_id"], "0x" + "bb" * 20)
+    status = await processor.get_status(result["deposit_id"], "0x" + "bb" * 20)
     assert status is not None
     assert status["status"] == "pending"
     assert "detail" not in status
