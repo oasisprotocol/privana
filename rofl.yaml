@@ -1,5 +1,5 @@
 name: privana
-version: 3.0.2
+version: 3.0.4
 tee: tdx
 kind: container
 resources:
@@ -62,7 +62,7 @@ deployments:
     app_id: rofl1qz20hu6qztr665w0t4d6y75fys6nq0j3xg24y0ey
     network: testnet
     paratime: sapphire
-    admin: easy
+    admin: 0xD17a67Ba1AAEDB6AA9B9A0c7ffb1020c951630F0
     oci_repository: rofl.sh/68e77c16-1772-4704-a61e-46b5b0d40329:1787056637
     artifacts:
       container:
@@ -80,7 +80,7 @@ deployments:
         - id: HrmgPQNWyy9pnt7g4aTJttaWRg+iI/JPOpI9X971GCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
         - id: zHfMCzeB4Kp3/BNGNEPVuhn88nY0A49MJem2ys//JbMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
       endorsements:
-        - any: {}
+        - provider_instance_admin: oasis1qpsmn7u78k9gm6jyra6zm2lu0n949pztgqpxss4n
       fees: endorsing_node
       max_expiration: 3
     secrets:
@@ -116,12 +116,14 @@ deployments:
         - id: opcqBGImWWe9/31YpdhuG6fIaXZH0yxv9WI2W0efzFIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
         - id: ocBDVtCyaOYu7WAyUeVtFF6aBqndpEvM/GGp+8cqB+gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
       endorsements:
-        - provider_instance_admin: oasis1qzql9cw9ly746jren7j66jscd36h5c3mfq6d6mct
+        - and:
+          - provider_instance_admin: oasis1qzql9cw9ly746jren7j66jscd36h5c3mfq6d6mct
+          - provider_instance_creator: oasis1qzql9cw9ly746jren7j66jscd36h5c3mfq6d6mct
       fees: endorsing_node
       max_expiration: 3
     secrets:
       - name: ALCHEMY_API_KEY
-        value: pGJwa1ggJZlnbqC9PdW3EY8b7q/1mmKHDa+KrtuUoX/0rYNRXg5kbmFtZVgfBiOjEJguCpyi3B7pnover4t/lqTtYqTYjWk6tsgWhGVub25jZU+J2kr8BCXyZ/oB5Rg4iY1ldmFsdWVYJc+0rcicYGp0fE5tnufQiPq3cdRHbqMkHtluXeujqTqpLGRDmaA=
+        value: pGJwa1ggQ1wF7+5tpP18XSEsgCIjMK7mq4PRIh7pwMxJgAsyikNkbmFtZVgfiOcJV+TLX7YwlxWjR2DOjw/PgVcm5+uavMTlxysBuGVub25jZU99I9CrTNZVBgoSnAu0eFFldmFsdWVYKiIjh5oI/xFWDQLfiai54hqmIFPHfbXr44j4/ALTgtcv2FgwGj30MaxviA==
       - name: MOONPAY_API_KEY
         value: pGJwa1ggZ8ZDXcH/LjWM5DrA589apaH2x2eoaDg+iQo6BNphP1hkbmFtZVgfQ1DJBIHqc+OMfavoFAlgPTuHvE3m06lSowdqtujPtmVub25jZU/iTBTaZS9C0R4VZgzJPutldmFsdWVYNt6FkkVhfgX/l6KrWn/zgyLaYekTVMww+qNQn3so501ReBUYdEMDap21x3ztxtv6pYLcC3GarQ==
       - name: MOONPAY_SECRET_KEY
