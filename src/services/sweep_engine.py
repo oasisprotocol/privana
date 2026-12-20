@@ -39,6 +39,7 @@ import logging
 import os
 import time
 from dataclasses import asdict, dataclass, field, fields
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Dict, Iterator, NamedTuple, Optional, Protocol, runtime_checkable
@@ -171,6 +172,18 @@ def _transfer_query(
     }
 
 
+def _transfer_timestamp(transfer: dict) -> int | None:
+    """A missing or invalid date must never prevent a transfer from being claimed."""
+    metadata = transfer.get("metadata")
+    if not isinstance(metadata, dict):
+        return None
+    try:
+        date = datetime.fromisoformat(metadata["blockTimestamp"])
+        return int(date.timestamp()) if date.tzinfo is not None else None
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
 def _tx_id(tx: dict) -> tuple:
     return (tx["tx_hash"].lower(), tx["from_address"].lower(), tx["amount"])
 
@@ -245,7 +258,7 @@ class SweepRecord:
     token_address: Optional[str] = None  # None for native
     deposit_id_hex: str = ""  # hex-encoded bytes32
     # Txes to the deposit address this sweep claimed: tx_hash, from_address, amount, block,
-    # and the KYT verdict once there is one (kyt). Only the clean ones are swept.
+    # timestamp, and the KYT verdict once there is one (kyt). Only the clean ones are swept.
     incoming_txes: list[dict] = field(default_factory=list)
     scanned_to_block: int = 0  # last block the incoming txes were read up to
     sweep_tx: Optional[str] = None  # signed raw sweep tx, rebroadcast if the node loses it
@@ -571,6 +584,7 @@ class SweepEngine:
         """
         params = _transfer_query(chain_id, token_address, from_block, to_block)
         params["toAddress"] = deposit_address
+        params["withMetadata"] = True  # adds the block timestamp
         gas_tank = (await self._get_gas_tank_address()).lower()
         return [
             {
@@ -578,6 +592,7 @@ class SweepEngine:
                 "from_address": transfer["from"],
                 "amount": int(transfer["rawContract"]["value"], 16),
                 "block": int(transfer["blockNum"], 16),
+                "timestamp": _transfer_timestamp(transfer),
             }
             for transfer in await self._asset_transfers(w3, chain_id, params)
             if transfer["from"].lower() != gas_tank

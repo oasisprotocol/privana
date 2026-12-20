@@ -126,6 +126,7 @@ def _single_chain_node(
         "hash": "0x" + "ab" * 32,
         "from": BENEFICIARY,
         "blockNum": hex(DEPOSIT_BLOCK),
+        "metadata": {"blockTimestamp": "2026-01-01T00:00:00.000Z"},
         "rawContract": {"value": hex(deposit)},
     }
 

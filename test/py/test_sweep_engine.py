@@ -18,6 +18,7 @@ from fake_chain import (
     SWEEP_FEE,
     AwaitableValue,
     attach_chain,
+    block_timestamp,
     settle,
 )
 from web3 import Web3
@@ -72,6 +73,7 @@ def state_dir(tmp_path):
 @pytest.fixture
 def mock_accounting():
     svc = AsyncMock()
+    svc.get_gas_tank_address.return_value = "0x" + "ff" * 20
     svc.generate_sweep_native = AsyncMock(return_value=b"\x01\x02\x03")
     svc.generate_sweep_erc20 = AsyncMock(return_value=b"\x04\x05\x06")
     svc.generate_gas_funding_tx = AsyncMock(return_value=b"\x07\x08\x09")
@@ -129,9 +131,12 @@ def _serve_deposit(w3, amount, block=1):
         "from": "0x" + "cc" * 20,
         "blockNum": hex(block),
         "rawContract": {"value": hex(amount)},
+        "metadata": {"blockTimestamp": block_timestamp(block)},
     }
 
     async def transfers(_method, params):
+        if "toAddress" in params[0]:
+            assert params[0]["withMetadata"] is True
         return {"result": {"transfers": [] if "fromAddress" in params[0] else [transfer]}}
 
     w3.provider.make_request = AsyncMock(side_effect=transfers)
@@ -533,6 +538,7 @@ async def test_claim_schedules_the_transfers_with_their_amount(engine):
             "from_address": "0x" + "cc" * 20,
             "amount": 9_000_000,
             "block": 1,
+            "timestamp": 1,
         }
     ]
     assert claim.record.scanned_to_block == 1000 - get_finality_depth(84532)

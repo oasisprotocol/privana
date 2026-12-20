@@ -1,6 +1,7 @@
 """A fake node for sweep engine tests: one chain, as the sweeps of one deposit address see it."""
 
 import asyncio
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -18,6 +19,11 @@ DEPOSITOR = "0x" + "cc" * 20
 
 # Tests that replace asyncio.sleep still need to yield to the event loop.
 REAL_SLEEP = asyncio.sleep
+
+
+def block_timestamp(block: int) -> str:
+    """As Alchemy formats it: one block a second since the epoch."""
+    return datetime.fromtimestamp(block, UTC).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
 class AwaitableValue:
@@ -102,6 +108,7 @@ class FakeChain:
                 "to": to,
                 "blockNum": hex(block),
                 "rawContract": {"value": hex(amount)},
+                "metadata": {"blockTimestamp": block_timestamp(block)},
             }
         )
 
