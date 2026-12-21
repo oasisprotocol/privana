@@ -133,7 +133,7 @@ def _build_kyt_exempt_accounts() -> Dict[int, Tuple[str, ...]]:
     accounts = json.loads(os.getenv("KYT_EXEMPT_ACCOUNTS") or "{}")
     if not isinstance(accounts, dict):
         raise ValueError("KYT_EXEMPT_ACCOUNTS must map chain IDs to address lists")
-    result = {}
+    result: Dict[int, Tuple[str, ...]] = {}
     for chain, addresses in accounts.items():
         if not chain.isdecimal() or not isinstance(addresses, list):
             raise ValueError(f"Invalid KYT_EXEMPT_ACCOUNTS entry for chain {chain!r}")
