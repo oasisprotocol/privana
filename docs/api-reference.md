@@ -153,7 +153,9 @@ has something to claim; an address runs its sweeps one after another. Poll
 `incoming_txes` in the response while the ROFL's storage has them; otherwise the list is empty.
 A client can get deposit id at later time from `GET /deposits/by-tx/{tx_hash}`: the ids of the
 caller's deposits, in flight or credited, provided incoming tx (one tx can trigger several deposits).
-Each incoming tx gets a KYT verdict (`kyt`: null until it is sent to KYT, `pending` until KYT
+Privana marks transfers from senders listed in `KYT_EXEMPT_ACCOUNTS` for that chain as
+`clean` locally. These transfers do not count toward the hourly screening limit.
+Each incoming tx gets a KYT verdict (`kyt`: null before screening, `pending` until KYT
 decides) before anything is swept. As soon as one is `clean`, the clean ones are swept; a
 `pending` one then moves to the next deposit. While none is `clean`, later transfers join the
 waiting deposit.

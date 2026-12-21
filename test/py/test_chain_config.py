@@ -13,6 +13,7 @@ from src.config import (
     NATIVE_TOKEN_SYMBOLS,
     _build_chain_rpc_urls,
     _build_gas_prices,
+    _build_kyt_exempt_accounts,
     _build_limit_exempt_accounts,
     _build_token_infos,
 )
@@ -293,3 +294,30 @@ def test_deployed_limit_exempt_accounts_parses(monkeypatch, env_file):
     exempt = _build_limit_exempt_accounts()
     assert len(exempt) == len([entry for entry in raw.split(",") if entry.strip()])
     assert len(set(exempt)) == len(exempt), f"{env_file} lists an address twice"
+
+
+def test_kyt_exempt_accounts(monkeypatch):
+    monkeypatch.delenv("KYT_EXEMPT_ACCOUNTS", raising=False)
+    assert _build_kyt_exempt_accounts() == {}
+    monkeypatch.setenv("KYT_EXEMPT_ACCOUNTS", json.dumps({"1": [EXEMPT_LP.lower()]}))
+    assert _build_kyt_exempt_accounts() == {1: (EXEMPT_LP,)}
+
+
+@pytest.mark.parametrize("raw", ["[]", '{"1": "bad"}', '{"1": ["bad"]}', '{"base": []}'])
+def test_invalid_kyt_exempt_accounts(monkeypatch, raw):
+    monkeypatch.setenv("KYT_EXEMPT_ACCOUNTS", raw)
+    with pytest.raises(ValueError, match="KYT_EXEMPT_ACCOUNTS"):
+        _build_kyt_exempt_accounts()
+
+
+@pytest.mark.parametrize(
+    "network, counts",
+    [
+        ("mainnet", {1: 2, 8453: 2, 999: 1}),
+        ("testnet", {11155111: 1, 84532: 1}),
+    ],
+)
+def test_deployed_kyt_exempt_accounts(monkeypatch, network, counts):
+    env = dotenv_values(Path(__file__).resolve().parents[2] / f".env.{network}")
+    monkeypatch.setenv("KYT_EXEMPT_ACCOUNTS", env["KYT_EXEMPT_ACCOUNTS"])
+    assert {k: len(v) for k, v in _build_kyt_exempt_accounts().items()} == counts

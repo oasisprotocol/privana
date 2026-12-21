@@ -128,6 +128,22 @@ def _build_limit_exempt_accounts() -> Tuple[str, ...]:
     return tuple(Web3.to_checksum_address(address) for address in addresses)
 
 
+def _build_kyt_exempt_accounts() -> Dict[int, Tuple[str, ...]]:
+    """Sender addresses that skip KYT on each chain."""
+    accounts = json.loads(os.getenv("KYT_EXEMPT_ACCOUNTS") or "{}")
+    if not isinstance(accounts, dict):
+        raise ValueError("KYT_EXEMPT_ACCOUNTS must map chain IDs to address lists")
+    result = {}
+    for chain, addresses in accounts.items():
+        if not chain.isdecimal() or not isinstance(addresses, list):
+            raise ValueError(f"Invalid KYT_EXEMPT_ACCOUNTS entry for chain {chain!r}")
+        for address in addresses:
+            if not isinstance(address, str) or not Web3.is_address(address):
+                raise ValueError(f"Invalid KYT_EXEMPT_ACCOUNTS address {address!r}")
+        result[int(chain)] = tuple(Web3.to_checksum_address(a) for a in addresses)
+    return result
+
+
 def _get_bool(name: str) -> bool:
     value = os.getenv(name)
     normalized = value.strip().lower()
@@ -329,6 +345,7 @@ def load_settings(refresh: bool = False) -> Settings:
             auth_authorize_rate_limit=_get_int("AUTH_AUTHORIZE_RATE_LIMIT"),
             auth_token_rate_limit=_get_int("AUTH_TOKEN_RATE_LIMIT"),
             trust_x_forwarded_for=_get_bool("TRUST_X_FORWARDED_FOR"),
+            kyt_exempt_accounts=_build_kyt_exempt_accounts(),
             kyt_api_url=os.getenv("KYT_API_URL"),
             kyt_api_key=os.getenv("KYT_API_KEY"),
             moonpay_api_key=os.getenv("MOONPAY_API_KEY"),
