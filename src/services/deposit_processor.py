@@ -233,6 +233,19 @@ class DepositProcessor:
         """deposit_ids of the beneficiary's deposits with this incoming tx."""
         return self._sweep.get_deposit_ids_by_tx_hash(tx_hash, beneficiary)
 
+    def get_transfers(self, beneficiary: str) -> list[Dict]:
+        """Every transfer the beneficiary's deposits claimed, newest first."""
+        token_infos = load_settings().token_infos
+        return [
+            {
+                **t,
+                "amount": str(t["amount"]),
+                "withdrawn_amount": str(t.get("withdrawn_amount", 0)),
+                "chain_id": t["chain_id"] or token_infos.get(t["token_id"], {}).get("chain_id"),
+            }
+            for t in self._sweep.get_transfers(beneficiary)
+        ]
+
     async def get_status(self, deposit_id_hex: str, beneficiary: str) -> Dict | None:
         """The local sweep record's status, else of the finished deposit: credited, or an error
         if no tx passed KYT."""

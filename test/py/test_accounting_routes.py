@@ -591,6 +591,76 @@ def test_deposit_ids_by_tx_lists_every_deposit_of_the_caller_the_tx_funded(
     assert response.status_code == 404
 
 
+def test_deposits_lists_the_callers_transfers_only(monkeypatch, tmp_path) -> None:
+    """A transfer saved before timestamps were, of a token no longer configured, is listed too."""
+    engine = _status_processor(monkeypatch, tmp_path)
+    settings = MagicMock(token_infos={TOKEN_ID_HEX: {"chain_id": 84532}})
+    monkeypatch.setattr("src.services.deposit_processor.load_settings", lambda: settings)
+    tx = {"tx_hash": "0x" + "ab" * 32, "from_address": "0x" + "cd" * 20, "amount": 5, "block": 7}
+    for n, (beneficiary, token_id, txes) in enumerate(
+        [
+            (BENEFICIARY, TOKEN_ID_HEX, [{**tx, "timestamp": 1700000000, "kyt": "review"}]),
+            (BENEFICIARY, "0x" + "77" * 32, [tx]),
+            ("0x" + "ee" * 20, TOKEN_ID_HEX, [tx]),
+        ],
+        start=1,
+    ):
+        finished = SweepRecord(
+            deposit_address="0x" + f"{n:02x}" * 20,
+            chain_id=84532,
+            state=SweepState.SWEPT,
+            beneficiary=beneficiary,
+            chain_type="evm",
+            version=0,
+            token_id_hex=token_id,
+            deposit_id_hex="0x" + f"{n:02x}" * 32,
+            incoming_txes=txes,
+        )
+        engine._save_scan(token_id, finished.deposit_address, 7, finished=finished)
+
+        if n == 2:
+            # A legacy scan has no chain id.
+            scan = engine._load_scan(token_id, finished.deposit_address)
+            del scan["chain_id"]
+            engine._write_scan(token_id, finished.deposit_address, scan)
+
+    client = _make_client()
+    response = client.get(
+        "/v1/accounting/deposits",
+        headers={"X-SIWE-Token": _siwe_token(monkeypatch, valid_for=60)},
+        params={"beneficiary": "0x" + "ee" * 20},  # ignored, only the token identifies the caller
+    )
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    shared = {**tx, "amount": "5", "withdrawn_amount": "0", "withdrawal_block": None}
+    assert response.json() == [
+        {
+            **shared,
+            "token_id": TOKEN_ID_HEX,
+            "chain_id": 84532,
+            "timestamp": 1700000000,
+            "kyt": "review",
+            "deposit_id": "0x" + "01" * 32,
+            "status": "rejected",
+        },
+        {
+            **shared,
+            "token_id": "0x" + "77" * 32,
+            "chain_id": None,
+            "timestamp": None,
+            "kyt": None,
+            "deposit_id": "0x" + "02" * 32,
+            "status": "credited",
+        },
+    ]
+    assert client.get("/v1/accounting/deposits").status_code == 401
+    expired = _siwe_token(monkeypatch, valid_for=-60)
+    assert (
+        client.get("/v1/accounting/deposits", headers={"X-SIWE-Token": expired}).status_code == 401
+    )
+
+
 def test_deposit_status_pending_in_memory(monkeypatch) -> None:
     """When a sweep record exists in memory, return pending."""
     mock_processor = MagicMock(spec=DepositProcessor)

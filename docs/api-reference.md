@@ -78,6 +78,7 @@ POST /auth/token {grant_type=authorization_code, code, code_verifier, …}
 |---|---|---|
 | `POST /deposits/address` | required | `Authorization: Bearer …` or `X-SIWE-Token` |
 | `POST /deposits/check` | required | same |
+| `GET /deposits` | required | same |
 | `GET /deposits/status/{id}` | required | same |
 | `GET /deposits/by-tx/{tx_hash}` | required | same |
 | `POST /funds/withdraw-from-lock` | required | same |
@@ -165,6 +166,32 @@ address for an emergency withdraw. A deposit with no `clean` tx ends as `error`.
 `credited` doesn't mean every claimed transfer was credited: `amount` is what was, and the `kyt` of
 each incoming tx tells which were not. A transfer that moved to the next deposit is no longer in
 `incoming_txes`; find its new deposit id with `GET /deposits/by-tx/{tx_hash}`.
+
+`GET /deposits` returns the authenticated caller's claimed transfers, newest first.
+Each row includes `tx_hash`, `from_address`, `amount`, `token_id`, `chain_id`, `block`,
+`timestamp` (Unix seconds), `deposit_id`, the original `kyt` verdict and a separate `status`.
+
+| Status | Meaning |
+|---|---|
+| `pending` | Waiting for KYT, a sweep, a retry or credit. |
+| `credited` | Credited to the caller's balance. |
+| `rejected` | KYT returned `flagged` or `review`, or a withdrawal or discarded claim left funds outside the range the scanner can credit. |
+| `withdrawn` | Emergency withdrawals cover the full transfer amount. |
+
+An emergency withdrawal specifies an amount for an asset at an address. It has no deposit ID.
+History attributes the amount to uncredited transfers at that address for that asset, oldest
+block first (transaction hash breaks ties), through the withdrawal block. This is an estimate
+when the address holds multiple transfers or unclaimed funds. `withdrawn_amount` shows the
+amount attributed so far and `withdrawal_block` the last contributing block or null.
+Both amounts are decimal strings in token base units. If a finalized check finds the native
+balance empty after a withdrawal, the attributed amount includes the gas paid from that balance.
+Check the current balance before withdrawing.
+
+History reads only local ROFL storage. Run `POST /deposits/check` after finality to discover new
+transfers and withdrawals. Transfers excluded by the minimum are absent. Old or undated transfers
+have a null `timestamp` and sort last. A legacy token missing from configuration can have a null
+`chain_id`. A discarded claim has a null `deposit_id` until reclaimed. Losing ROFL storage loses
+this history.
 
 Native sweeps are paid for by the operator: gas is funded to the deposit address for each claim,
 and whatever it leaves behind stays at the address and is never credited.

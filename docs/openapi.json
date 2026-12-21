@@ -458,6 +458,124 @@
         "title": "DepositIncomingTx",
         "type": "object"
       },
+      "DepositTransfer": {
+        "description": "A transfer to one of the caller's deposit addresses.",
+        "properties": {
+          "amount": {
+            "title": "Amount",
+            "type": "string"
+          },
+          "block": {
+            "title": "Block",
+            "type": "integer"
+          },
+          "chain_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Source chain. May be unknown for a legacy, unconfigured token.",
+            "title": "Chain Id"
+          },
+          "deposit_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Null if the claim was discarded before the deposit finished.",
+            "title": "Deposit Id"
+          },
+          "from_address": {
+            "title": "From Address",
+            "type": "string"
+          },
+          "kyt": {
+            "anyOf": [
+              {
+                "enum": [
+                  "clean",
+                  "flagged",
+                  "review",
+                  "pending"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "KYT verdict: null until the tx is sent to KYT, pending until KYT decides. Only clean transactions are swept; flagged and review ones stay at the deposit address for an emergency withdraw.",
+            "title": "Kyt"
+          },
+          "status": {
+            "description": "Pending until credited or rejected. Rejected transfers failed KYT or are no longer eligible for credit. Withdrawn means fully withdrawn.",
+            "enum": [
+              "pending",
+              "credited",
+              "rejected",
+              "withdrawn"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "timestamp": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Block time in Unix seconds, or null if unavailable.",
+            "title": "Timestamp"
+          },
+          "token_id": {
+            "title": "Token Id",
+            "type": "string"
+          },
+          "tx_hash": {
+            "title": "Tx Hash",
+            "type": "string"
+          },
+          "withdrawal_block": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Last block with a withdrawal allocated to this transfer.",
+            "title": "Withdrawal Block"
+          },
+          "withdrawn_amount": {
+            "default": "0",
+            "description": "Amount attributed oldest first in base units, including gas on a confirmed native drain.",
+            "title": "Withdrawn Amount",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tx_hash",
+          "from_address",
+          "amount",
+          "block",
+          "token_id",
+          "status"
+        ],
+        "title": "DepositTransfer",
+        "type": "object"
+      },
       "ExpiredLocksResponse": {
         "description": "Response containing expired locks for a user.",
         "properties": {
@@ -2927,6 +3045,81 @@
           }
         ],
         "summary": "Get Balance",
+        "tags": [
+          "Accounting"
+        ]
+      }
+    },
+    "/v1/accounting/deposits": {
+      "get": {
+        "description": "Every transfer claimed at the caller's deposit addresses, newest first, with its status.\n\nRun POST /deposits/check after finality to discover new transfers and withdrawals.",
+        "operationId": "get_deposits_v1_accounting_deposits_get",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-SIWE-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Siwe-Token"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DepositTransfer"
+                  },
+                  "title": "Response Get Deposits V1 Accounting Deposits Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Deposits",
         "tags": [
           "Accounting"
         ]

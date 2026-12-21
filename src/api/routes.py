@@ -1,5 +1,6 @@
 """FastAPI routes exposing the Accounting module flows."""
 
+import asyncio
 import logging
 import time
 from typing import Optional
@@ -37,6 +38,7 @@ from src.models.accounting import (
     DepositAddressResponse,
     DepositCheckRequest,
     DepositCheckResponse,
+    DepositTransfer,
     ExpiredLocksResponse,
     HistoryResponse,
     JwtSiweTokenResponse,
@@ -520,6 +522,20 @@ async def check_deposit(
     except Exception as exc:
         logger.exception("Failed to process deposit")
         raise HTTPException(status_code=500, detail="Internal error") from exc
+
+
+@router.get("/deposits", response_model=list[DepositTransfer])
+async def get_deposits(
+    response: Response, beneficiary: str = Depends(_require_caller)
+) -> list[DepositTransfer]:
+    """Every transfer claimed at the caller's deposit addresses, newest first, with its status.
+
+    Run POST /deposits/check after finality to discover new transfers and withdrawals.
+    """
+    response.headers.update(no_store_headers())
+    # Reading the local history files must not block the sweep and recovery tasks.
+    transfers = await asyncio.to_thread(get_deposit_processor().get_transfers, beneficiary)
+    return [DepositTransfer(**t) for t in transfers]
 
 
 @router.get("/deposits/status/{deposit_id}", response_model=DepositCheckResponse)
