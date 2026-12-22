@@ -687,9 +687,6 @@ class DepositTransfer(DepositIncomingTx):
     """A transfer to one of the caller's deposit addresses."""
 
     token_id: str
-    chain_id: int | None = Field(
-        default=None, description="Source chain. May be unknown for a legacy, unconfigured token."
-    )
     timestamp: int | None = Field(
         default=None,
         description="Block time in Unix seconds, or null if unavailable.",
@@ -698,18 +695,8 @@ class DepositTransfer(DepositIncomingTx):
         default=None,
         description="Null if the claim was discarded before the deposit finished.",
     )
-    withdrawn_amount: str = Field(
-        default="0",
-        description="Amount attributed oldest first in base units, including gas on a confirmed native drain.",
-    )
-    withdrawal_block: int | None = Field(
-        default=None, description="Last block with a withdrawal allocated to this transfer."
-    )
-    status: Literal["pending", "credited", "rejected", "withdrawn"] = Field(
-        description=(
-            "Pending until credited or rejected. Rejected transfers failed KYT or are no longer "
-            "eligible for credit. Withdrawn means fully withdrawn."
-        )
+    status: Literal["pending", "credited", "rejected"] = Field(
+        description="Credit status. Rejected transfers failed KYT or are no longer eligible for credit."
     )
 
 

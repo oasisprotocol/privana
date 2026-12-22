@@ -241,8 +241,7 @@ class TransferStatus(str, Enum):
 
     PENDING = "pending"  # waits for KYT, the sweep or the credit
     CREDITED = "credited"
-    REJECTED = "rejected"  # no longer creditable, still available for emergency withdrawal
-    WITHDRAWN = "withdrawn"  # taken out with an emergency withdraw
+    REJECTED = "rejected"  # no longer eligible for credit
 
 
 class SweepState(str, Enum):
@@ -505,7 +504,7 @@ class SweepEngine:
         """Scan file of this token and address: ``scanned_to_block``, the last block a finished
         deposit covered, and ``deposits`` with the beneficiary, incoming txes and source chain
         ``sweep_tx_hash`` (None if no tx passed KYT) of each finished deposit_id. History also keeps emergency
-        withdrawals by block and transfers released from unfinished records."""
+        withdrawal events by block and transfers released from unfinished records."""
         path = self._scan_path(token_id_hex, deposit_address)
         if not path.exists():
             return {}
@@ -526,7 +525,6 @@ class SweepEngine:
             scan["scanned_to_block"] = block
         deposits = scan.setdefault("deposits", {})
         if finished is not None:
-            scan["chain_id"] = finished.chain_id
             if scan.get("released"):
                 # A reverted sweep can be claimed again. Its finished entry replaces the copy.
                 claimed = _tx_ids(finished.incoming_txes)
@@ -547,34 +545,24 @@ class SweepEngine:
         os.replace(str(tmp), str(path))
 
     @staticmethod
-    def _track_withdrawals(scan: dict, withdraws: list[dict], *, drained: bool = False) -> bool:
-        """An overlapping scan replaces each block's total instead of adding it twice.
-        A finalized empty native balance also accounts for gas paid by the address."""
+    def _track_withdrawals(scan: dict, withdraws: list[dict]) -> bool:
+        """Keep outgoing events by asset and address. A rescan replaces whole blocks."""
         if not withdraws:
             return False
-        totals: dict[str, int] = {}
+        by_block: dict[str, list[dict]] = {}
         for tx in withdraws:
-            block = str(tx["block"])
-            totals[block] = totals.get(block, 0) + tx["amount"]
+            by_block.setdefault(str(tx["block"]), []).append(tx)
         saved = scan.setdefault("withdrawals", {})
-        changed = False
-        for block, amount in totals.items():
-            entry = {"amount": amount}
-            if saved.get(block, {}).get("drained") or (
-                drained and block == str(withdraws[-1]["block"])
-            ):
-                entry["drained"] = True
-            if saved.get(block) != entry:
-                saved[block] = entry
-                changed = True
-        return changed
+        if all(saved.get(block) == events for block, events in by_block.items()):
+            return False
+        saved.update(by_block)
+        return True
 
     def _save_released(self, record: SweepRecord, txes: list[dict], withdraws: list[dict]) -> None:
         """Preserve transfers that are about to lose their claim without moving the cursor."""
         if not txes:
             return
         scan = self._load_scan(record.token_id_hex, record.deposit_address)
-        scan["chain_id"] = record.chain_id
         self._track_withdrawals(scan, withdraws)
         saved = scan.setdefault("released", [])
         seen = _tx_ids(saved)
@@ -583,7 +571,7 @@ class SweepEngine:
         self._write_scan(record.token_id_hex, record.deposit_address, scan)
 
     def _release_record(self, record: SweepRecord, withdraws: list[dict]) -> None:
-        """Keep claimed transfers visible until reclaimed or withdrawn."""
+        """Keep claimed transfers visible even after a claim is discarded."""
         self._save_released(record, record.incoming_txes, withdraws)
         self._delete_record(record.deposit_id_hex)
 
@@ -634,7 +622,6 @@ class SweepEngine:
             scan = json.loads(path.read_text()) if path.exists() else {}
             token_id = "0x" + path.stem.split("_")[1]
             rows = self._history_rows(scan, active.get(path, []), beneficiary)
-            self._apply_withdrawals(rows, scan.get("withdrawals", {}))
             transfers.extend(dict(t, token_id=token_id) for t in rows)
         return sorted(
             transfers,
@@ -650,9 +637,11 @@ class SweepEngine:
         rows: list[dict] = []
         seen: set[tuple] = set()
 
-        def add(
-            txes: list[dict], deposit_id: str | None, chain_id: int | None, finished: bool = False
-        ) -> None:
+        # The scanner excludes all incoming txes through the last withdrawal block.
+        # This determines credit eligibility only. No outgoing amount belongs to a specific tx.
+        cutoff = max(map(int, scan.get("withdrawals", {})), default=-1)
+
+        def add(txes: list[dict], deposit_id: str | None, finished: bool = False) -> None:
             for tx in txes:
                 if _tx_id(tx) in seen:
                     continue
@@ -660,58 +649,30 @@ class SweepEngine:
                 behind_cursor = deposit_id is None and tx["block"] <= scan.get(
                     "scanned_to_block", 0
                 )
-                if behind_cursor or tx.get("kyt") in (KytVerdict.FLAGGED, KytVerdict.REVIEW):
+                if (
+                    (not finished and tx["block"] <= cutoff)
+                    or behind_cursor
+                    or tx.get("kyt") in (KytVerdict.FLAGGED, KytVerdict.REVIEW)
+                ):
                     status = TransferStatus.REJECTED
                 elif finished:
                     status = TransferStatus.CREDITED
                 else:
                     status = TransferStatus.PENDING
-                rows.append(dict(tx, deposit_id=deposit_id, chain_id=chain_id, status=status))
+                rows.append(dict(tx, deposit_id=deposit_id, status=status))
             seen.update(_tx_ids(txes))
 
         deposits = scan.get("deposits", {})
         for deposit_id, entry in deposits.items():
             if entry["beneficiary"].lower() == beneficiary:
-                add(entry["incoming_txes"], deposit_id, scan.get("chain_id"), finished=True)
+                add(entry["incoming_txes"], deposit_id, finished=True)
         for record in sorted(records, key=lambda r: r.deposit_id_hex.lower() in deposits):
-            add(record.incoming_txes, record.deposit_id_hex, record.chain_id)
+            add(record.incoming_txes, record.deposit_id_hex)
         released = [
             tx for tx in scan.get("released", []) if tx["beneficiary"].lower() == beneficiary
         ]
-        add(released, None, scan.get("chain_id"))
+        add(released, None)
         return rows
-
-    @staticmethod
-    def _apply_withdrawals(rows: list[dict], withdrawals: dict[str, dict]) -> None:
-        """Emergency withdrawals specify an asset and amount, not a deposit. Attribute
-        them oldest first, never to later transfers or funds already credited."""
-        if not withdrawals or not rows:
-            return
-        held = sorted(
-            (t for t in rows if t["status"] != TransferStatus.CREDITED),
-            key=lambda t: (t["block"], t["tx_hash"]),
-        )
-        index = 0
-        outflows = sorted((int(k), v) for k, v in withdrawals.items())
-        for block, outflow in outflows:
-            amount = outflow["amount"]
-            drained = outflow.get("drained", False)
-            while (amount or drained) and index < len(held) and held[index]["block"] <= block:
-                tx = held[index]
-                previous = tx.get("withdrawn_amount", 0)
-                remaining = tx["amount"] - previous
-                taken = remaining if drained else min(amount, remaining)
-                tx["withdrawn_amount"] = previous + taken
-                tx["withdrawal_block"] = block
-                amount = max(0, amount - taken)
-                if tx["withdrawn_amount"] < tx["amount"]:
-                    break
-                tx["status"] = TransferStatus.WITHDRAWN
-                index += 1
-        # The sweep engine won't claim even the remainder of a pre-withdrawal tx.
-        for tx in held[index:]:
-            if tx["block"] <= outflows[-1][0]:
-                tx["status"] = TransferStatus.REJECTED
 
     async def _get_balance(
         self, w3: AsyncWeb3, token_address: Optional[str], holder: str, block="latest"
@@ -872,10 +833,7 @@ class SweepEngine:
             return BalanceClaim(BalanceClaimStatus.NONE)
         deposit_id_hex = _to_hex(os.urandom(32))
         existing = self.get_record(token_id_hex, deposit_address)
-        if (scan or existing) and self._track_withdrawals(
-            scan, withdraws, drained=token_address is None and balance == 0
-        ):
-            scan["chain_id"] = chain_id
+        if (scan or existing) and self._track_withdrawals(scan, withdraws):
             self._write_scan(token_id_hex, deposit_address, scan)
         if to_block < from_block:
             return BalanceClaim(BalanceClaimStatus.NONE)

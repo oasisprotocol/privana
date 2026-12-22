@@ -524,13 +524,13 @@ async def check_deposit(
         raise HTTPException(status_code=500, detail="Internal error") from exc
 
 
-@router.get("/deposits", response_model=list[DepositTransfer])
-async def get_deposits(
+@router.get("/deposits/transfers", response_model=list[DepositTransfer])
+async def get_deposit_transfers(
     response: Response, beneficiary: str = Depends(_require_caller)
 ) -> list[DepositTransfer]:
     """Every transfer claimed at the caller's deposit addresses, newest first, with its status.
 
-    Run POST /deposits/check after finality to discover new transfers and withdrawals.
+    Run POST /deposits/check after finality to discover new incoming transfers.
     """
     response.headers.update(no_store_headers())
     # Reading the local history files must not block the sweep and recovery tasks.

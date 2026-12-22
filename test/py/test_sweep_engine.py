@@ -1704,7 +1704,7 @@ async def test_a_withdraw_drops_the_pending_tx_a_credited_deposit_passed_on(
 
     assert [t["amount"] for t in joined.record.incoming_txes] == [7 * 10**6]
     assert _listed(engine) == {
-        _tx_hash(2): "withdrawn",
+        _tx_hash(2): "rejected",
         _tx_hash(3): "credited",
         chain.transfers[-1]["hash"]: "pending",
     }
@@ -1796,7 +1796,7 @@ def _listed(engine, beneficiary="0x" + "bb" * 20) -> dict[str, str]:
 
 
 @pytest.mark.asyncio
-async def test_a_held_tx_is_listed_as_rejected_until_it_is_withdrawn(engine, chain, kyt_provider):
+async def test_a_withdrawal_does_not_change_finished_transfer_statuses(engine, chain, kyt_provider):
     chain.deposit(5 * 10**6, native=False, block=2)
     kyt_provider.verdicts[_tx_hash(3)] = KytVerdict.FLAGGED
     claim = await _claim(engine, "erc20")
@@ -1812,7 +1812,7 @@ async def test_a_held_tx_is_listed_as_rejected_until_it_is_withdrawn(engine, cha
     _withdraw(chain, 5 * 10**6, chain.head + 1)
     await chain.advance(chain.head + 1 + FINALITY_DEPTH)
     await _claim(engine, "erc20")
-    assert _listed(engine) == {_tx_hash(2): "credited", _tx_hash(3): "withdrawn"}
+    assert _listed(engine) == {_tx_hash(2): "credited", _tx_hash(3): "rejected"}
 
     # Held after the withdraw, so not taken by it.
     chain.deposit(7 * 10**6, native=False, block=chain.head + 1)
@@ -1841,12 +1841,12 @@ async def test_a_tx_withdrawn_before_its_deposit_finished_stays_listed(
             await engine.sweep(_id_bytes(record))
     else:
         await _claim(engine, "erc20")  # nothing new: the record stays as it is
-    assert _listed(engine) == {_tx_hash(2): "withdrawn"}
+    assert _listed(engine) == {_tx_hash(2): "rejected"}
 
     chain.deposit(7 * 10**6, native=False, block=chain.head)
     await chain.advance(chain.head + FINALITY_DEPTH)
     await _claim(engine, "erc20")
-    assert _listed(engine) == {_tx_hash(2): "withdrawn", chain.transfers[-1]["hash"]: "pending"}
+    assert _listed(engine) == {_tx_hash(2): "rejected", chain.transfers[-1]["hash"]: "pending"}
 
 
 @pytest.mark.asyncio
@@ -1861,9 +1861,7 @@ async def test_a_bad_timestamp_does_not_block_a_claim(engine, chain, metadata):
 
 
 @pytest.mark.asyncio
-async def test_partial_withdrawals_only_cover_older_uncredited_amounts_once(
-    engine, chain, kyt_provider
-):
+async def test_partial_withdrawals_are_recorded_separately_once(engine, chain, kyt_provider):
     chain.deposit(5 * 10**6, native=False, block=2)
     kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.FLAGGED
     kyt_provider.verdicts[_tx_hash(3)] = KytVerdict.REVIEW
@@ -1876,15 +1874,18 @@ async def test_partial_withdrawals_only_cover_older_uncredited_amounts_once(
     await chain.advance(block + FINALITY_DEPTH)
     await _claim(engine, "erc20")
     await _claim(engine, "erc20")  # overlapping range
-    assert _listed(engine) == {_tx_hash(2): "withdrawn", _tx_hash(3): "rejected"}
-    latest, first = engine.get_transfers(record.beneficiary)
-    assert first["withdrawn_amount"] == first["amount"]
-    assert (latest["withdrawn_amount"], latest["withdrawal_block"]) == (1, block)
+    assert _listed(engine) == {_tx_hash(2): "rejected", _tx_hash(3): "rejected"}
+    scan = engine._load_scan(record.token_id_hex, record.deposit_address)
+    events = scan["withdrawals"][str(block)]
+    assert [event["amount"] for event in events] == [1000 * 10**6, 1]
+    assert [event["tx_hash"] for event in events] == [t["hash"] for t in chain.transfers[-2:]]
+    for row in engine.get_transfers(record.beneficiary):
+        assert "withdrawn_amount" not in row and "withdrawal_block" not in row
 
     _withdraw(chain, 5 * 10**6 - 1, chain.head + 1)
     await chain.advance(chain.head + 1 + FINALITY_DEPTH)
     await _claim(engine, "erc20")
-    assert _listed(engine) == {_tx_hash(2): "withdrawn", _tx_hash(3): "withdrawn"}
+    assert _listed(engine) == {_tx_hash(2): "rejected", _tx_hash(3): "rejected"}
 
 
 @pytest.mark.asyncio
@@ -1899,7 +1900,7 @@ async def test_releasing_a_record_is_idempotent_and_keeps_repeated_logs(engine, 
         assert len(engine.get_transfers(record.beneficiary)) == 2
     engine._release_record(record, withdraws)
     rows = engine.get_transfers(record.beneficiary)
-    assert [t["status"] for t in rows] == ["withdrawn", "withdrawn"]
+    assert [t["status"] for t in rows] == ["rejected", "rejected"]
     assert engine.get_transfers("0x" + "ee" * 20) == []
 
 
@@ -1915,7 +1916,7 @@ async def test_a_lost_nonce_does_not_erase_the_withdrawn_tx(engine, chain):
     assert engine.get_record_by_deposit_id(record.deposit_id_hex) is None
     assert _listed(engine) == {_tx_hash(2): "pending"}
     await _claim(engine, "erc20")
-    assert _listed(engine) == {_tx_hash(2): "withdrawn"}
+    assert _listed(engine) == {_tx_hash(2): "rejected"}
 
 
 @pytest.mark.asyncio
@@ -1933,7 +1934,7 @@ async def test_a_reverted_transfer_is_listed_once_after_reclaim(engine, chain):
 
 
 @pytest.mark.asyncio
-async def test_a_final_empty_native_balance_accounts_for_withdrawal_gas(
+async def test_native_withdrawal_excludes_only_earlier_transfers_from_credit(
     engine, chain, kyt_provider
 ):
     kyt_provider.verdicts[_tx_hash(1)] = KytVerdict.PENDING
@@ -1943,11 +1944,11 @@ async def test_a_final_empty_native_balance_accounts_for_withdrawal_gas(
     assert chain.native == 0
     await chain.advance(chain.head + FINALITY_DEPTH)
     await _claim(engine, "native")
-    assert _listed(engine) == {_tx_hash(1): "withdrawn"}
+    assert _listed(engine) == {_tx_hash(1): "rejected"}
     chain.deposit(10**17, block=chain.head + 1)
     await chain.advance(chain.head + 1 + FINALITY_DEPTH)
     await _claim(engine, "native")
-    assert _listed(engine) == {_tx_hash(1): "withdrawn", chain.transfers[-1]["hash"]: "pending"}
+    assert _listed(engine) == {_tx_hash(1): "rejected", chain.transfers[-1]["hash"]: "pending"}
 
 
 @pytest.mark.asyncio

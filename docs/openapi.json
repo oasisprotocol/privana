@@ -469,18 +469,6 @@
             "title": "Block",
             "type": "integer"
           },
-          "chain_id": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Source chain. May be unknown for a legacy, unconfigured token.",
-            "title": "Chain Id"
-          },
           "deposit_id": {
             "anyOf": [
               {
@@ -516,12 +504,11 @@
             "title": "Kyt"
           },
           "status": {
-            "description": "Pending until credited or rejected. Rejected transfers failed KYT or are no longer eligible for credit. Withdrawn means fully withdrawn.",
+            "description": "Credit status. Rejected transfers failed KYT or are no longer eligible for credit.",
             "enum": [
               "pending",
               "credited",
-              "rejected",
-              "withdrawn"
+              "rejected"
             ],
             "title": "Status",
             "type": "string"
@@ -544,24 +531,6 @@
           },
           "tx_hash": {
             "title": "Tx Hash",
-            "type": "string"
-          },
-          "withdrawal_block": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Last block with a withdrawal allocated to this transfer.",
-            "title": "Withdrawal Block"
-          },
-          "withdrawn_amount": {
-            "default": "0",
-            "description": "Amount attributed oldest first in base units, including gas on a confirmed native drain.",
-            "title": "Withdrawn Amount",
             "type": "string"
           }
         },
@@ -3050,81 +3019,6 @@
         ]
       }
     },
-    "/v1/accounting/deposits": {
-      "get": {
-        "description": "Every transfer claimed at the caller's deposit addresses, newest first, with its status.\n\nRun POST /deposits/check after finality to discover new transfers and withdrawals.",
-        "operationId": "get_deposits_v1_accounting_deposits_get",
-        "parameters": [
-          {
-            "in": "header",
-            "name": "Authorization",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Authorization"
-            }
-          },
-          {
-            "in": "header",
-            "name": "X-SIWE-Token",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "X-Siwe-Token"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "items": {
-                    "$ref": "#/components/schemas/DepositTransfer"
-                  },
-                  "title": "Response Get Deposits V1 Accounting Deposits Get",
-                  "type": "array"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "security": [
-          {
-            "HTTPBearer": []
-          }
-        ],
-        "summary": "Get Deposits",
-        "tags": [
-          "Accounting"
-        ]
-      }
-    },
     "/v1/accounting/deposits/address": {
       "post": {
         "description": "Get the user's dedicated per-user deposit address.",
@@ -3434,6 +3328,81 @@
           }
         ],
         "summary": "Get Deposit Status",
+        "tags": [
+          "Accounting"
+        ]
+      }
+    },
+    "/v1/accounting/deposits/transfers": {
+      "get": {
+        "description": "Every transfer claimed at the caller's deposit addresses, newest first, with its status.\n\nRun POST /deposits/check after finality to discover new incoming transfers.",
+        "operationId": "get_deposit_transfers_v1_accounting_deposits_transfers_get",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-SIWE-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Siwe-Token"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DepositTransfer"
+                  },
+                  "title": "Response Get Deposit Transfers V1 Accounting Deposits Transfers Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Deposit Transfers",
         "tags": [
           "Accounting"
         ]

@@ -109,11 +109,10 @@ Concurrency:
 
 Persistence: one JSON file per active sweep at `/data/sweep-engine/sweep_<deposit_id>.json` (matches `SweepRecord` dataclass; at most one unfinished sweep exists per asset and address, which `claim_balance` finds by scanning the records), and one `scan_<token_id>_<address>.json` per asset and address with the last block a finished deposit covered and, per finished deposit_id, its sweep tx hash and its incoming txes with their KYT verdicts, which `GET /deposits/status` returns once the record is gone.
 
-`GET /deposits` combines both files for the authenticated beneficiary. For history the scan file
-also stores the chain ID, emergency withdrawal totals by block, and transfers released from a
-discarded claim. These fields never advance the scan cursor. The history view counts a transfer
-once across retries and attributes withdrawals to the oldest uncredited transfers of that asset
-at that address. See the [deposit API](../docs/api-reference.md) for partial withdrawals.
+`GET /deposits/transfers` combines active and finished claims for the authenticated beneficiary.
+The scan file also preserves incoming transfers from discarded claims and records emergency
+withdrawals separately by block for each token and address. Neither advances the scan cursor.
+Retries do not duplicate transfers. See the [deposit API](../docs/api-reference.md).
 
 Recovery: the recovery loop (`SWEEP_RECOVERY_INTERVAL = 60s`, first pass at startup) calls `sweep()` for every unfinished record (one another task is already driving returns at once), so recovery follows the state on disk:
 - `SCHEDULED` / `GAS_FUNDED` → ask KYT about the transfers without a verdict (a pass with no clean one yet ends there), then fund a round if the sweep fee exceeds the funded amount (the sum of the deposit's mined funding rounds, capped per deposit at `GAS_FUNDING_AMOUNT_WEI`), then sign and prepare a fresh sweep. A native sweep leaves the funded amount behind. A fee above the cap, one that rose above the funded amount during the round, a funding still in flight after 300 s, or a nonce that moved in the last `finality_depth` blocks ends the pass without saving an error, and the next pass retries. A withdraw since the claim deletes the record.

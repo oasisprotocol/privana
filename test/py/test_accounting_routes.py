@@ -594,8 +594,6 @@ def test_deposit_ids_by_tx_lists_every_deposit_of_the_caller_the_tx_funded(
 def test_deposits_lists_the_callers_transfers_only(monkeypatch, tmp_path) -> None:
     """A transfer saved before timestamps were, of a token no longer configured, is listed too."""
     engine = _status_processor(monkeypatch, tmp_path)
-    settings = MagicMock(token_infos={TOKEN_ID_HEX: {"chain_id": 84532}})
-    monkeypatch.setattr("src.services.deposit_processor.load_settings", lambda: settings)
     tx = {"tx_hash": "0x" + "ab" * 32, "from_address": "0x" + "cd" * 20, "amount": 5, "block": 7}
     for n, (beneficiary, token_id, txes) in enumerate(
         [
@@ -618,27 +616,20 @@ def test_deposits_lists_the_callers_transfers_only(monkeypatch, tmp_path) -> Non
         )
         engine._save_scan(token_id, finished.deposit_address, 7, finished=finished)
 
-        if n == 2:
-            # A legacy scan has no chain id.
-            scan = engine._load_scan(token_id, finished.deposit_address)
-            del scan["chain_id"]
-            engine._write_scan(token_id, finished.deposit_address, scan)
-
     client = _make_client()
     response = client.get(
-        "/v1/accounting/deposits",
+        "/v1/accounting/deposits/transfers",
         headers={"X-SIWE-Token": _siwe_token(monkeypatch, valid_for=60)},
         params={"beneficiary": "0x" + "ee" * 20},  # ignored, only the token identifies the caller
     )
 
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
-    shared = {**tx, "amount": "5", "withdrawn_amount": "0", "withdrawal_block": None}
+    shared = {**tx, "amount": "5"}
     assert response.json() == [
         {
             **shared,
             "token_id": TOKEN_ID_HEX,
-            "chain_id": 84532,
             "timestamp": 1700000000,
             "kyt": "review",
             "deposit_id": "0x" + "01" * 32,
@@ -647,17 +638,19 @@ def test_deposits_lists_the_callers_transfers_only(monkeypatch, tmp_path) -> Non
         {
             **shared,
             "token_id": "0x" + "77" * 32,
-            "chain_id": None,
             "timestamp": None,
             "kyt": None,
             "deposit_id": "0x" + "02" * 32,
             "status": "credited",
         },
     ]
-    assert client.get("/v1/accounting/deposits").status_code == 401
+    assert client.get("/v1/accounting/deposits/transfers").status_code == 401
     expired = _siwe_token(monkeypatch, valid_for=-60)
     assert (
-        client.get("/v1/accounting/deposits", headers={"X-SIWE-Token": expired}).status_code == 401
+        client.get(
+            "/v1/accounting/deposits/transfers", headers={"X-SIWE-Token": expired}
+        ).status_code
+        == 401
     )
 
 
