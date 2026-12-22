@@ -517,7 +517,11 @@ def test_deposit_status_of_a_finished_deposit(
     assert body["status"] == status
     assert body["deposit_id"] == DEPOSIT_ID_HEX
     assert body["amount"] == amount
-    assert body["incoming_txes"] == [{**t, "amount": str(t["amount"])} for t in incoming_txes]
+    assert body["incoming_txes"] == [
+        {**t, "amount": str(t["amount"]), "timestamp": None} for t in incoming_txes
+    ]
+    engine._save_record(finished)  # crash between saving the scan and deleting the record
+    assert client.get("/v1/accounting/deposits").json() == [{**body, "token_id": TOKEN_ID_HEX}]
 
 
 def test_deposit_status_hides_another_users_credit(monkeypatch, tmp_path) -> None:
@@ -591,67 +595,41 @@ def test_deposit_ids_by_tx_lists_every_deposit_of_the_caller_the_tx_funded(
     assert response.status_code == 404
 
 
-def test_deposits_lists_the_callers_transfers_only(monkeypatch, tmp_path) -> None:
-    """A transfer saved before timestamps were, of a token no longer configured, is listed too."""
+def test_deposits_lists_only_the_callers_active_deposits(monkeypatch, tmp_path) -> None:
     engine = _status_processor(monkeypatch, tmp_path)
-    tx = {"tx_hash": "0x" + "ab" * 32, "from_address": "0x" + "cd" * 20, "amount": 5, "block": 7}
-    for n, (beneficiary, token_id, txes) in enumerate(
-        [
-            (BENEFICIARY, TOKEN_ID_HEX, [{**tx, "timestamp": 1700000000, "kyt": "review"}]),
-            (BENEFICIARY, "0x" + "77" * 32, [tx]),
-            ("0x" + "ee" * 20, TOKEN_ID_HEX, [tx]),
-        ],
-        start=1,
-    ):
-        finished = SweepRecord(
+    tx = {
+        "tx_hash": "0x" + "ab" * 32,
+        "from_address": "0x" + "cd" * 20,
+        "amount": 5,
+        "block": 7,
+        "timestamp": 1700000000,
+        "kyt": "pending",
+    }
+    for n, beneficiary in enumerate([BENEFICIARY, "0x" + "ee" * 20], start=1):
+        record = SweepRecord(
             deposit_address="0x" + f"{n:02x}" * 20,
             chain_id=84532,
-            state=SweepState.SWEPT,
+            state=SweepState.SCHEDULED,
             beneficiary=beneficiary,
             chain_type="evm",
             version=0,
-            token_id_hex=token_id,
+            token_id_hex=TOKEN_ID_HEX,
             deposit_id_hex="0x" + f"{n:02x}" * 32,
-            incoming_txes=txes,
+            incoming_txes=[tx],
         )
-        engine._save_scan(token_id, finished.deposit_address, 7, finished=finished)
+        engine._save_record(record)
+        if n == 2:
+            engine._save_scan(TOKEN_ID_HEX, record.deposit_address, 7, finished=record)
 
+    url = "/v1/accounting/deposits"
     client = _make_client()
-    response = client.get(
-        "/v1/accounting/deposits/transfers",
-        headers={"X-SIWE-Token": _siwe_token(monkeypatch, valid_for=60)},
-        params={"beneficiary": "0x" + "ee" * 20},  # ignored, only the token identifies the caller
-    )
-
-    assert response.status_code == 200
+    assert client.get(url).status_code == 401
+    response = client.get(url, headers={"X-SIWE-Token": _siwe_token(monkeypatch, valid_for=60)})
     assert response.headers["cache-control"] == "no-store"
-    shared = {**tx, "amount": "5"}
-    assert response.json() == [
-        {
-            **shared,
-            "token_id": TOKEN_ID_HEX,
-            "timestamp": 1700000000,
-            "kyt": "review",
-            "deposit_id": "0x" + "01" * 32,
-            "status": "rejected",
-        },
-        {
-            **shared,
-            "token_id": "0x" + "77" * 32,
-            "timestamp": None,
-            "kyt": None,
-            "deposit_id": "0x" + "02" * 32,
-            "status": "credited",
-        },
-    ]
-    assert client.get("/v1/accounting/deposits/transfers").status_code == 401
-    expired = _siwe_token(monkeypatch, valid_for=-60)
-    assert (
-        client.get(
-            "/v1/accounting/deposits/transfers", headers={"X-SIWE-Token": expired}
-        ).status_code
-        == 401
-    )
+    (deposit,) = response.json()
+    assert deposit["status"] == "pending"
+    assert deposit["deposit_id"] == "0x" + "01" * 32
+    assert deposit["incoming_txes"] == [{**tx, "amount": "5"}]
 
 
 def test_deposit_status_pending_in_memory(monkeypatch) -> None:

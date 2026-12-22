@@ -649,6 +649,9 @@ class DepositIncomingTx(BaseModel):
     from_address: str
     amount: str
     block: int
+    timestamp: int | None = Field(
+        default=None, description="Block time in Unix seconds, if available."
+    )
     kyt: Literal["clean", "flagged", "review", "pending"] | None = Field(
         default=None,
         description=(
@@ -680,23 +683,6 @@ class DepositCheckResponse(BaseModel):
             "Pending deposits only, from GET /deposits/status. Null until the sweep tx is "
             "signed, or when the chain can't be read."
         ),
-    )
-
-
-class DepositTransfer(DepositIncomingTx):
-    """A transfer to one of the caller's deposit addresses."""
-
-    token_id: str
-    timestamp: int | None = Field(
-        default=None,
-        description="Block time in Unix seconds, or null if unavailable.",
-    )
-    deposit_id: str | None = Field(
-        default=None,
-        description="Null if the claim was discarded before the deposit finished.",
-    )
-    status: Literal["pending", "credited", "rejected"] = Field(
-        description="Credit status. Rejected transfers failed KYT or are no longer eligible for credit."
     )
 
 

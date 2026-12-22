@@ -216,12 +216,15 @@ class DepositProcessor:
         if record.beneficiary.lower() != beneficiary.lower():
             return None
 
+        return self._active_status(record)
+
+    def _active_status(self, record: SweepRecord) -> Dict:
         if record.error:
             if record.sweep_tx_hash:
                 logger.warning(
                     "Sweep record has error after sweep tx broadcast; returning pending status: "
                     "deposit_id=%s sweep_tx=%s",
-                    deposit_id_hex,
+                    record.deposit_id_hex,
                     record.sweep_tx_hash,
                 )
                 return self._deposit_response("pending", record)
@@ -233,9 +236,18 @@ class DepositProcessor:
         """deposit_ids of the beneficiary's deposits with this incoming tx."""
         return self._sweep.get_deposit_ids_by_tx_hash(tx_hash, beneficiary)
 
-    def get_transfers(self, beneficiary: str) -> list[Dict]:
-        """Every transfer the beneficiary's deposits claimed, newest first."""
-        return [{**t, "amount": str(t["amount"])} for t in self._sweep.get_transfers(beneficiary)]
+    def get_deposits(self, beneficiary: str) -> list[Dict]:
+        """Read each file once. Finished entries supersede records awaiting cleanup."""
+        deposits = {
+            record.deposit_id_hex.lower(): self._active_status(record)
+            for record in self._sweep.active_deposits(beneficiary)
+        }
+        for deposit_id, token_id, entry in self._sweep.finished_deposits(beneficiary):
+            deposits[deposit_id] = {
+                **self._finished_status(deposit_id, entry),
+                "token_id": token_id,
+            }
+        return list(deposits.values())
 
     async def get_status(self, deposit_id_hex: str, beneficiary: str) -> Dict | None:
         """The local sweep record's status, else of the finished deposit: credited, or an error
@@ -252,6 +264,10 @@ class DepositProcessor:
         finished = self._sweep.get_finished_deposit(deposit_id_hex, beneficiary)
         if finished is None:
             return None
+        return self._finished_status(deposit_id_hex, finished)
+
+    @staticmethod
+    def _finished_status(deposit_id_hex: str, finished: Dict) -> Dict:
         txes = finished["incoming_txes"]
         status = {
             "status": "credited",

@@ -236,14 +236,6 @@ LATEST_BLOCK_NUMBER_CACHE_TTL_SECONDS = 2
 LATEST_BLOCK_NUMBER_TIMEOUT_SECONDS = 5
 
 
-class TransferStatus(str, Enum):
-    """Where one transfer to a deposit address stands, as the user sees it."""
-
-    PENDING = "pending"  # waits for KYT, the sweep or the credit
-    CREDITED = "credited"
-    REJECTED = "rejected"  # no longer eligible for credit
-
-
 class SweepState(str, Enum):
     SCHEDULED = "scheduled"
     GAS_FUNDED = "gas_funded"
@@ -503,8 +495,8 @@ class SweepEngine:
     def _load_scan(self, token_id_hex: str, deposit_address: str) -> dict:
         """Scan file of this token and address: ``scanned_to_block``, the last block a finished
         deposit covered, and ``deposits`` with the beneficiary, incoming txes and source chain
-        ``sweep_tx_hash`` (None if no tx passed KYT) of each finished deposit_id. History also keeps emergency
-        withdrawal events by block and transfers released from unfinished records."""
+        ``sweep_tx_hash`` (None if no tx passed KYT) of each finished deposit_id. Empty before
+        one."""
         path = self._scan_path(token_id_hex, deposit_address)
         if not path.exists():
             return {}
@@ -525,10 +517,6 @@ class SweepEngine:
             scan["scanned_to_block"] = block
         deposits = scan.setdefault("deposits", {})
         if finished is not None:
-            if scan.get("released"):
-                # A reverted sweep can be claimed again. Its finished entry replaces the copy.
-                claimed = _tx_ids(finished.incoming_txes)
-                scan["released"] = [tx for tx in scan["released"] if _tx_id(tx) not in claimed]
             deposits[finished.deposit_id_hex.lower()] = {
                 "beneficiary": finished.beneficiary,
                 "sweep_tx_hash": finished.sweep_tx_hash,
@@ -536,44 +524,23 @@ class SweepEngine:
                     t for t in finished.incoming_txes if t.get("kyt") != KytVerdict.PENDING
                 ],
             }
-        self._write_scan(token_id_hex, deposit_address, scan)
-
-    def _write_scan(self, token_id_hex: str, deposit_address: str, scan: dict) -> None:
         path = self._scan_path(token_id_hex, deposit_address)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(scan))
         os.replace(str(tmp), str(path))
 
-    @staticmethod
-    def _track_withdrawals(scan: dict, withdraws: list[dict]) -> bool:
-        """Keep outgoing events by asset and address. A rescan replaces whole blocks."""
-        if not withdraws:
-            return False
-        by_block: dict[str, list[dict]] = {}
-        for tx in withdraws:
-            by_block.setdefault(str(tx["block"]), []).append(tx)
-        saved = scan.setdefault("withdrawals", {})
-        if all(saved.get(block) == events for block, events in by_block.items()):
-            return False
-        saved.update(by_block)
-        return True
+    def active_deposits(self, beneficiary: str) -> Iterator[SweepRecord]:
+        for record in self._records():
+            if record.beneficiary.lower() == beneficiary.lower():
+                yield record
 
-    def _save_released(self, record: SweepRecord, txes: list[dict], withdraws: list[dict]) -> None:
-        """Preserve transfers that are about to lose their claim without moving the cursor."""
-        if not txes:
-            return
-        scan = self._load_scan(record.token_id_hex, record.deposit_address)
-        self._track_withdrawals(scan, withdraws)
-        saved = scan.setdefault("released", [])
-        seen = _tx_ids(saved)
-        # Preserve identical logs in one query but never append a retry after a crash.
-        saved.extend(dict(t, beneficiary=record.beneficiary) for t in txes if _tx_id(t) not in seen)
-        self._write_scan(record.token_id_hex, record.deposit_address, scan)
-
-    def _release_record(self, record: SweepRecord, withdraws: list[dict]) -> None:
-        """Keep claimed transfers visible even after a claim is discarded."""
-        self._save_released(record, record.incoming_txes, withdraws)
-        self._delete_record(record.deposit_id_hex)
+    def finished_deposits(self, beneficiary: str) -> Iterator[tuple[str, str, dict]]:
+        """Yield deposit ID, token ID and saved metadata for this beneficiary."""
+        for path in self._state_dir.glob("scan_*.json"):
+            token_id = "0x" + path.stem.split("_")[1]
+            for deposit_id, entry in json.loads(path.read_text()).get("deposits", {}).items():
+                if entry["beneficiary"].lower() == beneficiary.lower():
+                    yield deposit_id, token_id, entry
 
     def get_finished_deposit(self, deposit_id_hex: str, beneficiary: str) -> dict | None:
         """Local metadata of a finished deposit of ``beneficiary``, if this ROFL kept it."""
@@ -590,89 +557,18 @@ class SweepEngine:
         """deposit_ids of the beneficiary's in-flight and credited deposits with this incoming
         tx: one tx can fund several of them."""
         tx_hash = tx_hash.lower()
-        beneficiary = beneficiary.lower()
         deposit_ids = [
             record.deposit_id_hex
-            for record in self._records()
-            if record.beneficiary.lower() == beneficiary
-            and any(t["tx_hash"].lower() == tx_hash for t in record.incoming_txes)
+            for record in self.active_deposits(beneficiary)
+            if any(t["tx_hash"].lower() == tx_hash for t in record.incoming_txes)
         ]
-        for path in self._state_dir.glob("scan_*.json"):
-            credited = json.loads(path.read_text()).get("deposits", {})
-            for deposit_id_hex, entry in credited.items():
-                if entry["beneficiary"].lower() == beneficiary and any(
-                    t["tx_hash"].lower() == tx_hash for t in entry["incoming_txes"]
-                ):
-                    deposit_ids.append(deposit_id_hex)
+        deposit_ids.extend(
+            deposit_id
+            for deposit_id, _, entry in self.finished_deposits(beneficiary)
+            if any(t["tx_hash"].lower() == tx_hash for t in entry["incoming_txes"])
+        )
         # A credit saves the scan entry before it deletes the record: both can be on disk.
         return list(dict.fromkeys(deposit_ids))
-
-    def get_transfers(self, beneficiary: str) -> list[dict]:
-        """Every transfer the deposits of ``beneficiary`` claimed, newest first, with its
-        token_id, deposit_id (None after the claim was discarded) and status."""
-        beneficiary = beneficiary.lower()
-        active: dict[Path, list[SweepRecord]] = {}
-        for record in self._records():
-            if record.beneficiary.lower() == beneficiary:
-                path = self._scan_path(record.token_id_hex, record.deposit_address)
-                active.setdefault(path, []).append(record)
-
-        transfers: list[dict] = []
-        for path in set(self._state_dir.glob("scan_*.json")).union(active):
-            scan = json.loads(path.read_text()) if path.exists() else {}
-            token_id = "0x" + path.stem.split("_")[1]
-            rows = self._history_rows(scan, active.get(path, []), beneficiary)
-            transfers.extend(dict(t, token_id=token_id) for t in rows)
-        return sorted(
-            transfers,
-            key=lambda t: (t.get("timestamp") or 0, t["block"], t["tx_hash"], t["token_id"]),
-            reverse=True,
-        )
-
-    @staticmethod
-    def _history_rows(scan: dict, records: list[SweepRecord], beneficiary: str) -> list[dict]:
-        """Prefer the finished entry, then the active claim, then released txes.
-        Files may overlap during crash recovery. A pending successor takes priority over
-        its credited parent's copy, but the latter stays visible until it exists."""
-        rows: list[dict] = []
-        seen: set[tuple] = set()
-
-        # The scanner excludes all incoming txes through the last withdrawal block.
-        # This determines credit eligibility only. No outgoing amount belongs to a specific tx.
-        cutoff = max(map(int, scan.get("withdrawals", {})), default=-1)
-
-        def add(txes: list[dict], deposit_id: str | None, finished: bool = False) -> None:
-            for tx in txes:
-                if _tx_id(tx) in seen:
-                    continue
-                # A discarded successor behind the cursor can no longer be reclaimed.
-                behind_cursor = deposit_id is None and tx["block"] <= scan.get(
-                    "scanned_to_block", 0
-                )
-                if (
-                    (not finished and tx["block"] <= cutoff)
-                    or behind_cursor
-                    or tx.get("kyt") in (KytVerdict.FLAGGED, KytVerdict.REVIEW)
-                ):
-                    status = TransferStatus.REJECTED
-                elif finished:
-                    status = TransferStatus.CREDITED
-                else:
-                    status = TransferStatus.PENDING
-                rows.append(dict(tx, deposit_id=deposit_id, status=status))
-            seen.update(_tx_ids(txes))
-
-        deposits = scan.get("deposits", {})
-        for deposit_id, entry in deposits.items():
-            if entry["beneficiary"].lower() == beneficiary:
-                add(entry["incoming_txes"], deposit_id, finished=True)
-        for record in sorted(records, key=lambda r: r.deposit_id_hex.lower() in deposits):
-            add(record.incoming_txes, record.deposit_id_hex)
-        released = [
-            tx for tx in scan.get("released", []) if tx["beneficiary"].lower() == beneficiary
-        ]
-        add(released, None)
-        return rows
 
     async def _get_balance(
         self, w3: AsyncWeb3, token_address: Optional[str], holder: str, block="latest"
@@ -733,11 +629,7 @@ class SweepEngine:
             for deposit in (scan or {}).get("deposits", {}).values()
         }
         return [
-            {
-                "tx_hash": transfer["hash"],
-                "block": int(transfer["blockNum"], 16),
-                "amount": int(transfer["rawContract"]["value"], 16),
-            }
+            {"tx_hash": transfer["hash"], "block": int(transfer["blockNum"], 16)}
             for transfer in await self._asset_transfers(w3, chain_id, params)
             # An ERC20 sweep is also listed as a native transfer of 0; it takes nothing.
             if int(transfer["rawContract"]["value"], 16) > 0
@@ -802,19 +694,20 @@ class SweepEngine:
         else:
             from_block = scanned + 1
         if to_block < from_block:
-            # At exact finality the last outgoing transfer leaves no range to scan.
-            if not sent or (not in_flight and not scan):
-                return BalanceClaim(BalanceClaimStatus.NONE)
-            incoming_txes: list[dict] = []
-            withdraws = sent
-        else:
-            incoming_txes = await self._collect_incoming_txes(
-                w3, chain_id, deposit_address, token_address, from_block, to_block
-            )
-            # With no cursor, an unfinished deposit's tx may have left in ``sent``.
-            withdraws = sent + await self._collect_outgoing_txes(
-                w3, chain_id, deposit_address, token_address, from_block, to_block, scan
-            )
+            return BalanceClaim(BalanceClaimStatus.NONE)
+        incoming_txes = await self._collect_incoming_txes(
+            w3, chain_id, deposit_address, token_address, from_block, to_block
+        )
+        # With no scan file, a tx an unfinished deposit claimed may have left in ``sent``.
+        withdraws = sent + await self._collect_outgoing_txes(
+            w3,
+            chain_id,
+            deposit_address,
+            token_address,
+            from_block,
+            to_block,
+            scan,
+        )
         if withdraws:
             # Some funds left the address via emergency withdraw. Transfers up to that withdraw's
             # block are not creditable anymore, user should use emergency withdraw to obtain
@@ -831,12 +724,9 @@ class SweepEngine:
         if self._load_scan(token_id_hex, deposit_address) != scan:
             # A sweep was credited while we read: these transfers may be in it.
             return BalanceClaim(BalanceClaimStatus.NONE)
+
         deposit_id_hex = _to_hex(os.urandom(32))
         existing = self.get_record(token_id_hex, deposit_address)
-        if (scan or existing) and self._track_withdrawals(scan, withdraws):
-            self._write_scan(token_id_hex, deposit_address, scan)
-        if to_block < from_block:
-            return BalanceClaim(BalanceClaimStatus.NONE)
         if existing is not None:
             if self._get_deposit_id_lock(existing.deposit_id_hex).locked():
                 # A task drives it right now, maybe waiting on KYT: it would save it back.
@@ -909,9 +799,6 @@ class SweepEngine:
             incoming_txes=incoming_txes,
             scanned_to_block=to_block,
         )
-        if existing is not None and withdraws:
-            taken = [t for t in existing.incoming_txes if t["block"] <= withdraws[-1]["block"]]
-            self._save_released(existing, taken, [])
         self._save_record(record)
         return BalanceClaim(BalanceClaimStatus.STARTED, record, amount=amount)
 
@@ -1259,7 +1146,7 @@ class SweepEngine:
             self._load_scan(record.token_id_hex, deposit_address),
         )
         if withdraws:
-            self._release_record(record, withdraws)
+            self._delete_record(record.deposit_id_hex)
             raise ValueError(
                 f"Funds left {deposit_address} on chain {chain_id} at block "
                 f"{withdraws[-1]['block']} after sweep {record.deposit_id_hex} was claimed; "
@@ -1324,7 +1211,7 @@ class SweepEngine:
         receipt wait on every recovery pass. A tx signed in this pass skips the check: its
         nonce was just read, and a lagging node would only delay a healthy sweep.
 
-        Whether the tx reverted is decided once it is final. Not mined
+        Persists nothing: whether the tx reverted is decided once it is final. Not mined
         within the receipt wait → TimeoutError; the next pass sends it again.
         """
         w3 = self._get_web3(record.chain_id)
@@ -1343,7 +1230,7 @@ class SweepEngine:
                 record.deposit_address,
                 record.chain_id,
             )
-            self._release_record(record, [])
+            self._delete_record(record.deposit_id_hex)
             return False
         next_nonce = (
             await w3.eth.get_transaction_count(record.deposit_address)
@@ -1386,7 +1273,7 @@ class SweepEngine:
                 record.chain_id,
                 record.deposit_address,
             )
-            self._release_record(record, [])
+            self._delete_record(record.deposit_id_hex)
             return False
 
         self._recheck_served(record.chain_id)

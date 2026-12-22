@@ -78,7 +78,7 @@ POST /auth/token {grant_type=authorization_code, code, code_verifier, …}
 |---|---|---|
 | `POST /deposits/address` | required | `Authorization: Bearer …` or `X-SIWE-Token` |
 | `POST /deposits/check` | required | same |
-| `GET /deposits/transfers` | required | same |
+| `GET /deposits` | required | same |
 | `GET /deposits/status/{id}` | required | same |
 | `GET /deposits/by-tx/{tx_hash}` | required | same |
 | `POST /funds/withdraw-from-lock` | required | same |
@@ -167,25 +167,10 @@ address for an emergency withdraw. A deposit with no `clean` tx ends as `error`.
 each incoming tx tells which were not. A transfer that moved to the next deposit is no longer in
 `incoming_txes`; find its new deposit id with `GET /deposits/by-tx/{tx_hash}`.
 
-`GET /deposits/transfers` returns the authenticated caller's claimed transfers, newest first.
-Each row describes one incoming transfer. It includes `tx_hash`, `from_address`, `amount`
-(a decimal string in base units), `token_id`, `block`, `timestamp` (Unix seconds), the KYT
-verdict (`kyt`) and credit status (`status`). Decode the chain ID from `token_id`.
-Several transfers may share a `deposit_id`. A discarded claim has a null `deposit_id` until reclaimed.
-
-| Status | Meaning |
-|---|---|
-| `pending` | Waiting for KYT, a sweep, a retry or credit. |
-| `credited` | Credited to the caller's balance. |
-| `rejected` | KYT returned `flagged` or `review`, or the transfer is no longer eligible for credit. |
-
-An emergency withdrawal can take any amount from an address. It carries no reference to an
-incoming transfer. The scanner excludes uncredited transfers through the withdrawal block
-from future claims. Their status does not tell you how much remains at the address.
-
-History reads only local ROFL storage. Run `POST /deposits/check` after finality to discover new
-transfers. Transfers excluded by the minimum are absent. Undated transfers have a null
-`timestamp` and sort last. Losing ROFL storage loses this history.
+`GET /deposits` lists the caller's active and finished deposits kept in local ROFL storage.
+Each uses the same response as `GET /deposits/status/{deposit_id}`, without a live finality lookup.
+A credited deposit can include flagged incoming transactions. Check each entry's `kyt` verdict
+in `incoming_txes`. Its `timestamp` is the block time in Unix seconds, or null when unavailable.
 
 Native sweeps are paid for by the operator: gas is funded to the deposit address for each claim,
 and whatever it leaves behind stays at the address and is never credited.
