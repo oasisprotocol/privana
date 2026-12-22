@@ -50,6 +50,7 @@ def _settings(monkeypatch):
     """Claims read the exempt accounts and the token's minimum from the settings."""
     settings = SimpleNamespace(
         limit_exempt_accounts=(),
+        kyt_exempt_accounts={},
         token_infos={"0x" + "11" * 32: {"min_deposit": 0}, "0x" + "22" * 32: {"min_deposit": 0}},
     )
     monkeypatch.setattr("src.services.sweep_engine.load_settings", lambda: settings)
@@ -1741,3 +1742,35 @@ async def test_a_clean_tx_is_swept_while_the_kyt_service_is_down(
     await _sweep_until_credited(engine, chain, record)
 
     assert _credits(mock_accounting) == [(_id_bytes(record), 1000 * 10**6)]
+
+
+@pytest.mark.asyncio
+async def test_only_exempt_senders_skip_kyt(engine, chain, kyt_provider, _settings):
+    sender = "0x" + "ab" * 20
+    chain.deposit(5 * 10**6, native=False, block=2, sender=sender)
+    record = (await _claim(engine, "erc20")).record
+    _settings.kyt_exempt_accounts = {
+        record.chain_id: (
+            Web3.to_checksum_address(sender),
+            Web3.to_checksum_address(record.beneficiary),
+        ),
+        1: (Web3.to_checksum_address(record.incoming_txes[0]["from_address"]),),
+    }
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.FLAGGED
+
+    assert await engine._screen(record)
+    assert kyt_provider.asked == [_tx_hash(2)]
+    assert record.amount == 5 * 10**6
+    assert [t["kyt"] for t in record.incoming_txes] == ["flagged", "clean"]
+
+
+@pytest.mark.asyncio
+async def test_exempt_deposit_skips_kyt_call(engine, chain, _settings):
+    record = (await _claim(engine, "erc20")).record
+    sender = record.incoming_txes[0]["from_address"]
+    _settings.kyt_exempt_accounts = {record.chain_id: (Web3.to_checksum_address(sender),)}
+    with patch("src.services.sweep_engine.kyt.screen") as screen:
+        assert await engine._screen(record)
+        screen.assert_not_called()
+    saved = engine.get_record_by_deposit_id(record.deposit_id_hex)
+    assert saved.incoming_txes[0]["kyt"] == "clean"

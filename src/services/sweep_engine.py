@@ -902,10 +902,10 @@ class SweepEngine:
     async def _screen(self, record: SweepRecord) -> bool:
         """Get a KYT verdict for each incoming tx; True once the clean ones can be swept.
 
-        The txes without a verdict are sent to the KYT service in one call and the record is
-        saved after, so a restart never asks again about a tx that has one; a pending one, or
-        any when the service can't be reached, is asked about again on the next pass. The
-        clean ones are swept as soon as there is one, and the amount becomes their sum; txes
+        Mark exempt transfers clean locally and send the rest to KYT in one batch.
+        Save the verdicts so retries only ask about pending transfers, including those
+        for which the service was unreachable.
+        The clean ones are swept as soon as there is one, and the amount becomes their sum; txes
         still pending then move to a deposit of their own once it is credited. With no clean
         tx, the deposit waits while any is pending (a claim meanwhile adds new transfers to it),
         and otherwise ends here: the scan file keeps its txes and moves past them, and the
@@ -918,7 +918,14 @@ class SweepEngine:
             )
             self._delete_record(record.deposit_id_hex)
             return False
-        unscreened = [t for t in record.incoming_txes if t.get("kyt") in (None, KytVerdict.PENDING)]
+        exempt = load_settings().kyt_exempt_accounts.get(record.chain_id, ())
+        undecided = [t for t in record.incoming_txes if t.get("kyt") in (None, KytVerdict.PENDING)]
+        unscreened = []
+        for tx in undecided:
+            if exempt and Web3.to_checksum_address(tx["from_address"]) in exempt:
+                tx["kyt"] = KytVerdict.CLEAN.value
+            else:
+                unscreened.append(tx)
         if unscreened:
             try:
                 verdicts = await kyt.screen(
@@ -945,6 +952,7 @@ class SweepEngine:
                     record.deposit_id_hex,
                 )
                 tx["kyt"] = verdict.value
+        if undecided:
             self._save_record(record)
 
         amount = sum(t["amount"] for t in record.incoming_txes if t.get("kyt") == KytVerdict.CLEAN)
