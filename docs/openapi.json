@@ -3099,7 +3099,7 @@
     },
     "/v1/accounting/deposits/check": {
       "post": {
-        "description": "Claim funds that arrived at the caller's deposit address.\n\nReturns the in-flight deposits as pending statuses: 202 when a sweep was started or is\nin progress, 200 with an empty list when there is none.\nClients poll GET /deposits/status/{deposit_id} for completion.",
+        "description": "Claim funds that arrived at the caller's deposit address.\n\nReturns the in-flight deposits as pending statuses: 202 when a sweep was started or is\nin progress, 200 with an empty list when there is none, 503 when there may be one but a\nchain can't be read.\nClients poll GET /deposits/status/{deposit_id} for completion.",
         "operationId": "check_deposit_v1_accounting_deposits_check_post",
         "parameters": [
           {
@@ -3144,6 +3144,20 @@
             },
             "description": "Successful Response"
           },
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DepositCheckResponse"
+                  },
+                  "title": "Response 202 Check Deposit V1 Accounting Deposits Check Post",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "A sweep was started or is in progress"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -3153,6 +3167,9 @@
               }
             },
             "description": "Validation Error"
+          },
+          "503": {
+            "description": "A chain can't be read and no deposit is in flight"
           }
         },
         "security": [
@@ -4642,6 +4659,9 @@
               }
             },
             "description": "Successful Response"
+          },
+          "503": {
+            "description": "Sapphire can't be read"
           }
         },
         "summary": "List Tokens",
@@ -4676,6 +4696,9 @@
             },
             "description": "Successful Response"
           },
+          "404": {
+            "description": "The token is not registered"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -4685,6 +4708,9 @@
               }
             },
             "description": "Validation Error"
+          },
+          "503": {
+            "description": "Sapphire can't be read"
           }
         },
         "summary": "Get Token Info",

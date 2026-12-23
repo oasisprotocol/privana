@@ -6,6 +6,7 @@ import pytest
 from web3 import Web3
 
 from src.models.private_read import PrivateReadAuth
+from src.services.accounting_contract import ChainReadError
 from src.services.deposit_processor import DepositProcessor
 from src.services.sweep_engine import BalanceClaim, BalanceClaimStatus, SweepRecord, SweepState
 
@@ -73,17 +74,17 @@ async def test_process_native_deposit(processor, mock_sweep_engine, mock_account
 
 
 @pytest.mark.asyncio
-async def test_unconfigured_chain_is_skipped(processor, mock_sweep_engine, token_infos, caplog):
-    """A chain with no CHAIN_CONFIGS entry is logged and skipped, never swept."""
+async def test_unconfigured_chain_is_never_swept(processor, mock_sweep_engine, token_infos, caplog):
+    """A chain with no CHAIN_CONFIGS entry is logged and fails the check of its token."""
     token_infos[TOKEN_ID]["chain_id"] = 1234567
 
-    result = await processor.check_and_schedule_deposits(
-        version=0,
-        token_id=TOKEN_ID,
-        auth=PRIVATE_READ_AUTH,
-    )
+    with pytest.raises(ChainReadError):
+        await processor.check_and_schedule_deposits(
+            version=0,
+            token_id=TOKEN_ID,
+            auth=PRIVATE_READ_AUTH,
+        )
 
-    assert result == []
     assert "Unsupported chain_id" in caplog.text
     mock_sweep_engine.claim_balance.assert_not_called()
 
@@ -312,9 +313,7 @@ async def test_without_token_id_every_configured_token_is_claimed(processor, moc
 
 
 @pytest.mark.asyncio
-async def test_without_token_id_skips_a_token_that_fails(
-    processor, mock_sweep_engine, mock_accounting
-):
+async def test_a_failed_token_is_not_reported_as_nothing_to_claim(processor, mock_sweep_engine):
     mock_sweep_engine.claim_balance.side_effect = [
         ValueError("no verified RPC"),
         BalanceClaim(BalanceClaimStatus.NONE),
@@ -322,8 +321,26 @@ async def test_without_token_id_skips_a_token_that_fails(
         BalanceClaim(BalanceClaimStatus.NONE),
     ]
 
-    result = await processor.check_and_schedule_deposits(
+    with pytest.raises(ChainReadError):
+        await processor.check_and_schedule_deposits(
+            version=0, token_id=None, auth=PRIVATE_READ_AUTH
+        )
+
+
+@pytest.mark.asyncio
+async def test_a_failed_token_does_not_hide_a_pending_deposit(processor, mock_sweep_engine):
+    started = mock_sweep_engine.claim_balance.return_value
+    mock_sweep_engine.claim_balance.side_effect = [
+        ValueError("no verified RPC"),
+        started,
+        BalanceClaim(BalanceClaimStatus.NONE),
+        BalanceClaim(BalanceClaimStatus.NONE),
+    ]
+
+    [deposit] = await processor.check_and_schedule_deposits(
         version=0, token_id=None, auth=PRIVATE_READ_AUTH
     )
+    await processor.stop()
 
-    assert result == []
+    assert deposit["deposit_id"] == "0x" + "77" * 32
+    mock_sweep_engine.sweep.assert_called_once_with(b"\x77" * 32)

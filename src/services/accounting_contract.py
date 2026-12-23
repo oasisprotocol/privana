@@ -29,7 +29,7 @@ from src.clients.rofl import (
     RoflAppdClient,
     TransactionRevertedError,
 )
-from src.clients.web3_provider import make_async_web3
+from src.clients.web3_provider import make_async_web3, redact_urls
 from src.config import (
     CHAIN_NAMES,
     NATIVE_TOKEN_DECIMALS,
@@ -62,8 +62,10 @@ _INT256_MAX = 2**255 - 1
 _TOKEN_CONTEXT_CACHE_TTL = 3600  # 1 hour - token metadata rarely changes
 _TOKEN_SYMBOL_CACHE_TTL = 3600  # 1 hour - symbols rarely change
 _TOKEN_NAME_CACHE_TTL = 3600  # 1 hour - names rarely change
-_TOKEN_DECIMALS_CACHE_TTL = 3600  # 1 hour - decimals never change
-_TOKEN_LIST_CACHE_TTL = 300  # 5 minutes - token list rarely changes
+_TOKEN_DECIMALS_CACHE_TTL = float("inf")  # decimals never change
+_TOKEN_IDS_CACHE_TTL = 300  # 5 minutes - token list rarely changes
+_TOKEN_METADATA_RETRY_DELAY = 30  # keeps requests from asking a failing chain every time
+_TOKEN_METADATA_READ_TIMEOUT = 10  # rofl-proxy cuts a reply that stays idle for 30 s
 # Contract constants are not immutable across upgrades (gasLimitNativeSweep changed
 # in this branch), so the withdrawal gas limits expire like any other cached read.
 _WITHDRAWAL_GAS_LIMIT_CACHE_TTL = 300  # 5 minutes
@@ -156,6 +158,10 @@ class SubmissionOutcomeUnknownError(Exception):
     """Raised when the outcome of a signed write is unknown."""
 
 
+class ChainReadError(Exception):
+    """Raised when a chain can't be read, so the request can be retried."""
+
+
 @dataclass
 class TokenContext:
     """Derived metadata needed to craft withdrawal transactions."""
@@ -163,6 +169,7 @@ class TokenContext:
     chain_id: int
     token_address: Optional[ChecksumAddress]
     is_native: bool
+    data: bytes
 
 
 class AccountingContractService:
@@ -229,8 +236,11 @@ class AccountingContractService:
         self._token_decimals_cache: AsyncTTLCache[str, Optional[int]] = AsyncTTLCache(
             maxsize=_TOKEN_CACHE_MAXSIZE, ttl=_TOKEN_DECIMALS_CACHE_TTL
         )
-        self._token_list_cache: AsyncTTLCache[str, list[Dict[str, Any]]] = AsyncTTLCache(
-            maxsize=1, ttl=_TOKEN_LIST_CACHE_TTL
+        self._token_ids_cache: AsyncTTLCache[str, list[HexBytes]] = AsyncTTLCache(
+            maxsize=1, ttl=_TOKEN_IDS_CACHE_TTL
+        )
+        self._unreadable_token_fields: AsyncTTLCache[tuple, bool] = AsyncTTLCache(
+            maxsize=3 * _TOKEN_CACHE_MAXSIZE, ttl=_TOKEN_METADATA_RETRY_DELAY
         )
         self._withdrawal_gas_limits: AsyncTTLCache[str, int] = AsyncTTLCache(
             maxsize=2, ttl=_WITHDRAWAL_GAS_LIMIT_CACHE_TTL
@@ -562,6 +572,7 @@ class AccountingContractService:
             chain_id=chain_id,
             token_address=token_address,
             is_native=is_native,
+            data=token_data,
         )
 
     async def _get_withdrawal_gas_limit(self, is_native: bool) -> int:
@@ -627,6 +638,40 @@ class AccountingContractService:
                 f"({detail})."
             )
 
+    async def _read_erc20_field(self, context: TokenContext, field: str, output_type: str) -> Any:
+        """Read a metadata field on the token's own chain, None when it can't be read.
+
+        The callers' caches never hit on None, so the failure is remembered here.
+        """
+        key = (context.chain_id, context.token_address, field)
+        if self._unreadable_token_fields.get(key):
+            return None
+        abi = [
+            {
+                "constant": True,
+                "inputs": [],
+                "name": field,
+                "outputs": [{"name": "", "type": output_type}],
+                "type": "function",
+            }
+        ]
+        try:
+            chain_w3 = await self._get_chain_web3(context.chain_id)
+            token_contract = chain_w3.eth.contract(address=context.token_address, abi=abi)
+            return await asyncio.wait_for(
+                token_contract.functions[field]().call(), _TOKEN_METADATA_READ_TIMEOUT
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed to read %s of token %s on chain %s: %s",
+                field,
+                context.token_address,
+                context.chain_id,
+                redact_urls(exc) or type(exc).__name__,
+            )
+            self._unreadable_token_fields.set(key, True)
+            return None
+
     async def _get_token_symbol(self, token: HexBytes) -> Optional[str]:
         return await self._token_symbol_cache.get_or_set_async(
             token.hex(), lambda: self._fetch_token_symbol(token)
@@ -639,24 +684,7 @@ class AccountingContractService:
         if context.is_native:
             return NATIVE_TOKEN_SYMBOLS.get(context.chain_id, "ETH")
 
-        if context.token_address:
-            try:
-                chain_w3 = await self._get_chain_web3(context.chain_id)
-                erc20_abi = [
-                    {
-                        "constant": True,
-                        "inputs": [],
-                        "name": "symbol",
-                        "outputs": [{"name": "", "type": "string"}],
-                        "type": "function",
-                    }
-                ]
-                token_contract = chain_w3.eth.contract(address=context.token_address, abi=erc20_abi)
-                return await token_contract.functions.symbol().call()
-            except Exception:
-                return None
-
-        return None
+        return await self._read_erc20_field(context, "symbol", "string")
 
     async def _get_token_name(self, token: HexBytes) -> Optional[str]:
         return await self._token_name_cache.get_or_set_async(
@@ -670,24 +698,7 @@ class AccountingContractService:
         if context.is_native:
             return NATIVE_TOKEN_NAMES.get(context.chain_id, "Ether")
 
-        if context.token_address:
-            try:
-                chain_w3 = await self._get_chain_web3(context.chain_id)
-                erc20_abi = [
-                    {
-                        "constant": True,
-                        "inputs": [],
-                        "name": "name",
-                        "outputs": [{"name": "", "type": "string"}],
-                        "type": "function",
-                    }
-                ]
-                token_contract = chain_w3.eth.contract(address=context.token_address, abi=erc20_abi)
-                return await token_contract.functions.name().call()
-            except Exception:
-                return None
-
-        return None
+        return await self._read_erc20_field(context, "name", "string")
 
     async def _get_token_decimals(self, token: HexBytes) -> Optional[int]:
         return await self._token_decimals_cache.get_or_set_async(
@@ -701,24 +712,7 @@ class AccountingContractService:
         if context.is_native:
             return NATIVE_TOKEN_DECIMALS.get(context.chain_id, 18)
 
-        if context.token_address:
-            try:
-                chain_w3 = await self._get_chain_web3(context.chain_id)
-                erc20_abi = [
-                    {
-                        "constant": True,
-                        "inputs": [],
-                        "name": "decimals",
-                        "outputs": [{"name": "", "type": "uint8"}],
-                        "type": "function",
-                    }
-                ]
-                token_contract = chain_w3.eth.contract(address=context.token_address, abi=erc20_abi)
-                return await token_contract.functions.decimals().call()
-            except Exception:
-                return None
-
-        return None
+        return await self._read_erc20_field(context, "decimals", "uint8")
 
     # ------------------------------------------------------------------
     # Per-user deposit address operations
@@ -1254,56 +1248,49 @@ class AccountingContractService:
         fn = self.contract.functions.unlockAllExpiredLocks(user)
         return await self._submit(fn._encode_transaction_data())
 
-    async def get_token_info(self, token_id: str) -> Dict[str, Any]:
+    async def get_token_info(self, token_id: str) -> Optional[Dict[str, Any]]:
+        """A registered token's info, or None when the ID is not registered."""
         token_hex = self._require_hex(token_id, "token_id", expected_len=32)
-        contract_reader = self._get_reader_contract()
-
-        token_type, token_data = await contract_reader.functions.tokens(bytes(token_hex)).call()
-
-        token_type_names = {0: "NativeEVM", 1: "ERC20"}
-
-        result = {
-            "token_id": token_id.lower(),
-            "token_type": token_type,
-            "token_type_name": token_type_names.get(token_type, "Unknown"),
-            "data": "0x" + token_data.hex() if token_data else "0x",
-        }
-
-        if token_type == 0 and token_data:
-            chain_id = int.from_bytes(token_data[:32], byteorder="big")
-            result["chain_id"] = chain_id
-            result["chain_name"] = self.chain_names.get(chain_id, f"Chain {chain_id}")
-        elif token_type == 1 and len(token_data) >= 52:
-            chain_id = int.from_bytes(token_data[:32], byteorder="big")
-            token_address = "0x" + token_data[32:52].hex()
-            result["chain_id"] = chain_id
-            result["chain_name"] = self.chain_names.get(chain_id, f"Chain {chain_id}")
-            result["token_address"] = Web3.to_checksum_address(token_address)
-
-        result["symbol"] = await self._get_token_symbol(token_hex)
-        result["name"] = await self._get_token_name(token_hex)
-        result["decimals"] = await self._get_token_decimals(token_hex)
-
-        return result
+        try:
+            if token_hex not in await self._get_registered_token_ids():
+                return None
+            return await self._token_info(token_hex)
+        except Exception as exc:
+            raise ChainReadError("Failed to retrieve token info") from exc
 
     async def list_all_tokens(self) -> list[Dict[str, Any]]:
-        """List all registered tokens from the contract (cached for 5 minutes)."""
-        return await self._token_list_cache.get_or_set_async("all", self._fetch_all_tokens)
+        """List all registered tokens from the contract."""
+        token_ids = await self._get_registered_token_ids()
+        return await asyncio.gather(*(self._token_info(t) for t in token_ids))
 
-    async def _fetch_all_tokens(self) -> list[Dict[str, Any]]:
-        """Fetch all registered tokens from the contract (uncached)."""
-        contract_reader = self._get_reader_contract()
-        token_ids = await contract_reader.functions.getRegisteredTokens().call()
+    async def _get_registered_token_ids(self) -> list[HexBytes]:
+        async def fetch() -> list[HexBytes]:
+            contract_reader = self._get_reader_contract()
+            return [
+                HexBytes(t) for t in await contract_reader.functions.getRegisteredTokens().call()
+            ]
 
-        results = []
-        for token_id in token_ids:
-            token_id_hex = Web3.to_hex(token_id)
-            try:
-                info = await self.get_token_info(token_id_hex)
-                results.append(info)
-            except Exception:
-                logger.warning("Failed to fetch info for token %s", token_id_hex)
-        return results
+        return await self._token_ids_cache.get_or_set_async("all", fetch)
+
+    async def _token_info(self, token: HexBytes) -> Dict[str, Any]:
+        context = await self._get_token_context(token)
+        symbol, name, decimals = await asyncio.gather(
+            self._get_token_symbol(token),
+            self._get_token_name(token),
+            self._get_token_decimals(token),
+        )
+        return {
+            "token_id": _to_prefixed_hex(token),
+            "token_type": 0 if context.is_native else 1,
+            "token_type_name": "NativeEVM" if context.is_native else "ERC20",
+            "data": _to_prefixed_hex(context.data),
+            "chain_id": context.chain_id,
+            "chain_name": self.chain_names.get(context.chain_id, f"Chain {context.chain_id}"),
+            "token_address": context.token_address,
+            "symbol": symbol,
+            "name": name,
+            "decimals": decimals,
+        }
 
     async def get_withdrawal_nonce(self, user_address: str) -> Dict[str, Any]:
         """Get the current withdrawal nonce for a user."""

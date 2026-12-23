@@ -125,7 +125,8 @@ The deposit path is **address-based**: the contract derives a per-user address (
 2. user sends funds to that address on the source chain
 3. POST /deposits/check             → {token_id}  (optional: omit to check every configured token)
                                       returns the in-flight deposits as a list: 202 with
-                                      status="pending" entries, or 200 with an empty list
+                                      status="pending" entries, or 200 with an empty list.
+                                      Retry on 503: a chain can't be read
 4. GET /deposits/status/{deposit_id}  → poll while status="pending"
 ```
 
@@ -146,6 +147,10 @@ The response is a list of the in-flight deposits, each with `status="pending"`, 
   or another sweep holds the address right now (check again shortly). A transfer below the
   minimum is never claimed, even next to bigger ones: it stays at the address for an emergency
   withdraw.
+- `503`: nothing is known to be in flight, but the deposit address or at least one token could not
+  be read, so there may be something to claim. Retry it.
+
+With `202`, a token that could not be read is left out of the list. The next check covers it.
 
 A check without `token_id` reads all balances and starts one sweep per asset that
 has something to claim; an address runs its sweeps one after another. Poll
@@ -286,8 +291,8 @@ A `ContractLogicError` from Sapphire on any of these is mapped to `401 Invalid o
 
 | Endpoint | Returns |
 |---|---|
-| `GET /tokens` | List of every registered token. |
-| `GET /tokens/{token_id}` | One token's metadata: type, chain, address, symbol, decimals. |
+| `GET /tokens` | List of every registered token. A new registration can take 5 minutes to show up. |
+| `GET /tokens/{token_id}` | One token's metadata: type, chain, address, symbol, name, decimals. `404` if it is not registered. |
 | `GET /withdraw/{index}` | Public withdrawal record. |
 | `GET /withdraw/pending/{user}` | Pending withdrawals (public — knowing pending state isn't sensitive). |
 | `GET /withdraw/nonce/{user}` | Current withdrawal nonce. |
@@ -295,6 +300,10 @@ A `ContractLogicError` from Sapphire on any of these is mapped to `401 Invalid o
 | `GET /funds/lock/nonce/{user}` | Current createLock nonce. |
 | `GET /funds/modify-lock/nonce/{user}` | Current modifyLock nonce. |
 | `GET /funds/transfer-locked/nonce/{service}` | Current transferFromLock nonce. |
+
+Both token routes return `503` when Sapphire can't be read. `symbol`, `name` and `decimals` are read
+from the token's own chain and are `null` while that fails. Don't assume a default for `decimals`:
+request the token again later.
 
 ## Auth Endpoints
 
@@ -321,14 +330,14 @@ A `ContractLogicError` from Sapphire on any of these is mapped to `401 Invalid o
 | `400 Bad Request` | Semantic validation or business rule violation after the request model has parsed (for example malformed signed intent metadata or a modify-lock no-op). |
 | `401 Unauthorized` | Missing or invalid auth — bad SIWE token, expired JWT, both auth headers sent at once, or a provider webhook signature/JWT that fails verification. |
 | `403 Forbidden` | On-ramp record belongs to a different user or deposit address. |
-| `404 Not Found` | Status check for an unknown deposit. |
+| `404 Not Found` | Status check for an unknown deposit, or a token that is not registered. |
 | `409 Conflict` | The outcome of a lock, lock change or transfer is unknown. **Resends** under Conventions says how to tell whether it landed. |
 | `413 Payload Too Large` | A provider webhook body exceeds the 1 MiB cap. |
 | `422 Unprocessable Entity` | FastAPI/Pydantic request-model validation, or a contract revert after a parsed request reaches the chain. Contract-revert responses carry the revert reason when available. |
 | `429 Too Many Requests` | An auth/on-ramp/transfer rate limit or Transak upstream rate limit tripped. Honour `Retry-After` when present. |
 | `502 Bad Gateway` | A configured provider API is unavailable, malformed, or rejects an authenticated server request. |
 | `500 Internal Server Error` | Unexpected failure in the service layer. Errors are logged with stack traces — file an issue with the request id. |
-| `503 Service Unavailable` | A required integration is unavailable or fail-closed — intent keys, provider configuration, registered Transak asset, cached Transak webhook verification token. |
+| `503 Service Unavailable` | A required integration is unavailable or fail-closed — intent keys, provider configuration, registered Transak asset, cached Transak webhook verification token. On `POST /deposits/check`, `GET /tokens` and `GET /tokens/{token_id}`, a chain can't be read: retry the request. |
 
 ## Schemas
 
