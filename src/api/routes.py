@@ -1,6 +1,5 @@
 """FastAPI routes exposing the Accounting module flows."""
 
-import asyncio
 import logging
 import time
 from typing import Optional
@@ -529,7 +528,7 @@ async def get_deposits(
 ) -> list[dict]:
     """List the caller's active and finished deposits from local storage."""
     response.headers.update(no_store_headers())
-    return await asyncio.to_thread(get_deposit_processor().get_deposits, beneficiary)
+    return get_deposit_processor().get_deposits(beneficiary)
 
 
 @router.get("/deposits/status/{deposit_id}", response_model=DepositCheckResponse)

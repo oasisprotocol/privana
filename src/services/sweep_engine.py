@@ -499,7 +499,11 @@ class SweepEngine:
         addresses = self._load_deposits(finished.token_id_hex, finished.beneficiary)
         history = addresses.setdefault(finished.deposit_address.lower(), {})
         if finished.scanned_to_block:
-            history["scanned_to_block"] = finished.scanned_to_block
+            # After a crash a credited deposit can be saved again once its successor finished: the
+            # cursor must not move back, or the successor's transfers are claimed twice.
+            history["scanned_to_block"] = max(
+                finished.scanned_to_block, history.get("scanned_to_block", 0)
+            )
         deposits = history.setdefault("deposits", {})
         deposits[finished.deposit_id_hex.lower()] = {
             "token_id": finished.token_id_hex.lower(),
