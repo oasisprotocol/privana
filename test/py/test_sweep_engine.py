@@ -194,7 +194,7 @@ async def test_sweep_native_full_cycle(engine, mock_accounting, tmp_path):
     mock_accounting.credit_deposit.assert_called_once()
     # State is back to idle (record cleaned up)
     assert engine.get_record_by_deposit_id("0x" + "22" * 32) is None
-    assert (tmp_path / f"deposits_{'11' * 32}_{'bb' * 20}.json").is_file()
+    assert (tmp_path / ("bb" * 20) / f"deposits_{'11' * 32}.json").is_file()
     # A record without a scanned block (claimed before the upgrade) leaves the next claim to
     # start after the sweep, not from block 0.
     assert "scanned_to_block" not in engine._address_history(
@@ -1442,8 +1442,8 @@ async def test_rotated_addresses_share_history_but_scan_independently(
     assert second.amount == 3 * 10**6
     await engine.sweep(_id_bytes(second.record))
 
-    assert list(tmp_path.glob("deposits_*.json")) == [
-        tmp_path / f"deposits_{'22' * 32}_{'bb' * 20}.json"
+    assert list(tmp_path.rglob("deposits_*.json")) == [
+        tmp_path / ("bb" * 20) / f"deposits_{'22' * 32}.json"
     ]
     entries = dict(engine.finished_deposits(owner))
     assert entries[first.deposit_id_hex]["sweep_tx_hash"]

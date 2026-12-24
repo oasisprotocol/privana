@@ -588,7 +588,8 @@ def test_deposit_statuses_by_tx_list_every_deposit_of_the_caller_the_tx_funded(
             engine._save_record(credited)  # a credit that stopped before deleting its record
 
     # None of the caller's lookups should open an unrelated beneficiary's file.
-    (tmp_path / f"deposits_{'11' * 32}_{'ff' * 20}.json").write_text("invalid JSON")
+    (tmp_path / ("ff" * 20)).mkdir()
+    (tmp_path / ("ff" * 20) / f"deposits_{'11' * 32}.json").write_text("invalid JSON")
     client = _make_authed_client(monkeypatch)
     history = client.get("/v1/accounting/deposits").json()
     assert sorted((d["deposit_id"], d["token_id"]) for d in history) == [
