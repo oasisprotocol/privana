@@ -210,7 +210,8 @@ class DepositProcessor:
         incoming tx funded, by deposit_id. One tx can fund several, one per asset. ``tx_hash`` and
         ``beneficiary`` are lowercase."""
         statuses = {}
-        for record in self._sweep.active_deposits(beneficiary):
+        # All read before the first await: a deposit finishing meanwhile must not go missing.
+        for record in list(self._sweep.active_deposits(beneficiary)):
             if any(t["tx_hash"].lower() == tx_hash for t in record.incoming_txes):
                 statuses[record.deposit_id_hex] = await self._sweep_status(record)
 
@@ -220,7 +221,8 @@ class DepositProcessor:
         return statuses
 
     def get_deposits(self, beneficiary: str) -> list[Dict]:
-        """Read each file once. Finished entries supersede records awaiting cleanup."""
+        """Every active and finished deposit of the beneficiary. A finished one can still have its
+        record on disk after a crash: the finished entry wins."""
         deposits = {
             record.deposit_id_hex.lower(): self._active_status(record)
             for record in self._sweep.active_deposits(beneficiary)

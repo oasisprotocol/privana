@@ -1571,6 +1571,8 @@ async def test_a_deposit_waiting_on_kyt_takes_in_later_transfers_and_passes_on_p
 
     (successor,) = engine._records()
     assert [t["tx_hash"] for t in successor.incoming_txes] == [_tx_hash(2)]
+    credited = _finished(engine, claim.record)
+    assert [t["tx_hash"] for t in credited["incoming_txes"]] == [_tx_hash(3)]
 
     # A later transfer joins the successor; its pending tx, behind the cursor, stays in it.
     chain.deposit(7 * 10**6, native=False, block=chain.head - FINALITY_DEPTH + 1)
@@ -1686,6 +1688,34 @@ def test_a_finished_successor_is_not_saved_again(engine):
     engine._save_pending_as_successor(record)
 
     assert engine.get_record_by_deposit_id(successor.deposit_id_hex) is None
+
+
+@pytest.mark.asyncio
+async def test_recovering_a_credited_deposit_does_not_reclaim_its_successors_transfers(
+    engine, chain, kyt_provider
+):
+    """A crash leaves the record of a credited deposit, and its successor takes in a later
+    transfer and finishes first. The flagged tx left at the address would pay for a second
+    credit of that transfer."""
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.PENDING
+    chain.deposit(5 * 10**6, native=False, block=2)
+    parent = (await _claim(engine, "erc20")).record
+    with patch.object(engine, "_delete_record", side_effect=OSError("crash")):
+        with pytest.raises(OSError):
+            await _sweep_until_credited(engine, chain, parent)
+    credited = engine.get_record_by_deposit_id(parent.deposit_id_hex)
+    engine._delete_record(parent.deposit_id_hex)
+
+    chain.deposit(7 * 10**6, native=False, block=chain.head + 1)
+    await chain.advance(chain.head + 1 + FINALITY_DEPTH)
+    successor = (await _claim(engine, "erc20")).record
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.FLAGGED
+    await _sweep_until_credited(engine, chain, successor)
+
+    engine._save_record(credited)
+    await engine.sweep(_id_bytes(credited))
+
+    assert (await _claim(engine, "erc20")).status is BalanceClaimStatus.NONE
 
 
 @pytest.mark.asyncio

@@ -651,6 +651,11 @@ def test_deposits_lists_only_the_callers_active_deposits(monkeypatch, tmp_path) 
     assert deposit["deposit_id"] == "0x" + "01" * 32
     assert deposit["timestamp"] == 1700000000
     assert deposit["incoming_txes"] == [{**tx, "amount": "5"}]
+    other_users = client.get(
+        f"/v1/accounting/deposits/status/{'0x' + '02' * 32}",
+        headers={"X-SIWE-Token": _siwe_token(monkeypatch, valid_for=60)},
+    )
+    assert other_users.status_code == 404
 
 
 def test_each_credited_deposit_of_a_shared_tx_reports_its_own_token(monkeypatch, tmp_path) -> None:
