@@ -680,8 +680,8 @@ class DepositCheckResponse(BaseModel):
     finality: DepositFinalityProgress | None = Field(
         default=None,
         description=(
-            "Pending deposits only, from GET /deposits/status. Null until the sweep tx is "
-            "signed, or when the chain can't be read."
+            "Pending deposits only, from GET /deposits/status and status-by-tx. Null until "
+            "the sweep tx is signed, or when the chain can't be read."
         ),
     )
 

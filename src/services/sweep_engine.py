@@ -503,7 +503,7 @@ class SweepEngine:
             history["scanned_to_block"] = finished.scanned_to_block
         deposits = history.setdefault("deposits", {})
         deposits[finished.deposit_id_hex.lower()] = {
-            "beneficiary": finished.beneficiary,
+            "token_id": finished.token_id_hex.lower(),
             "created_at": int(finished.created_at),
             "sweep_tx_hash": finished.sweep_tx_hash,
             "incoming_txes": [
@@ -520,47 +520,12 @@ class SweepEngine:
             if record.beneficiary.lower() == beneficiary.lower():
                 yield record
 
-    def _deposit_histories(self, beneficiary: str) -> Iterator[tuple[str, dict]]:
-        """Yield the token ID and finished deposits for each of the caller's addresses."""
+    def finished_deposits(self, beneficiary: str) -> Iterator[tuple[str, dict]]:
+        """Yield deposit ID and saved metadata of this beneficiary's finished deposits."""
         owner = self._beneficiary_key(beneficiary)
         for path in self._state_dir.glob(f"deposits_*_{owner}.json"):
-            token_id = "0x" + path.stem.split("_")[1]
             for history in json.loads(path.read_text()).values():
-                yield token_id, history["deposits"]
-
-    def finished_deposits(self, beneficiary: str) -> Iterator[tuple[str, str, dict]]:
-        """Yield deposit ID, token ID and saved metadata for this beneficiary."""
-        for token_id, deposits in self._deposit_histories(beneficiary):
-            for deposit_id, entry in deposits.items():
-                if entry["beneficiary"].lower() == beneficiary.lower():
-                    yield deposit_id, token_id, entry
-
-    def get_finished_deposit(self, deposit_id_hex: str, beneficiary: str) -> dict | None:
-        """Local metadata of a finished deposit of ``beneficiary``, if this ROFL kept it."""
-        for _, deposits in self._deposit_histories(beneficiary):
-            entry = deposits.get(deposit_id_hex.lower())
-            if entry is not None:
-                if entry["beneficiary"].lower() != beneficiary.lower():
-                    return None
-                return entry
-        return None
-
-    def get_deposit_ids_by_tx_hash(self, tx_hash: str, beneficiary: str) -> list[str]:
-        """deposit_ids of the beneficiary's in-flight and credited deposits with this incoming
-        tx: one tx can fund several of them."""
-        tx_hash = tx_hash.lower()
-        deposit_ids = [
-            record.deposit_id_hex
-            for record in self.active_deposits(beneficiary)
-            if any(t["tx_hash"].lower() == tx_hash for t in record.incoming_txes)
-        ]
-        deposit_ids.extend(
-            deposit_id
-            for deposit_id, _, entry in self.finished_deposits(beneficiary)
-            if any(t["tx_hash"].lower() == tx_hash for t in entry["incoming_txes"])
-        )
-        # A credit saves the finished deposit before it deletes the record: both can be on disk.
-        return list(dict.fromkeys(deposit_ids))
+                yield from history["deposits"].items()
 
     async def _get_balance(
         self, w3: AsyncWeb3, token_address: Optional[str], holder: str, block="latest"

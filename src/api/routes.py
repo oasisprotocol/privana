@@ -553,13 +553,24 @@ async def get_deposit_status(
     return DepositCheckResponse(**status)
 
 
-@router.get("/deposits/by-tx/{tx_hash}", response_model=list[str])
-async def get_deposit_ids_by_tx(
+@router.get("/deposits/status-by-tx/{tx_hash}", response_model=dict[str, DepositCheckResponse])
+async def get_deposit_statuses_by_tx_hash(
     tx_hash: str,
     beneficiary: str = Depends(_require_caller),
-) -> list[str]:
-    """deposit_ids of the caller's deposits corresponding to the given incoming tx."""
-    return get_deposit_processor().get_deposit_ids_by_tx_hash(_normalise_hex(tx_hash), beneficiary)
+) -> dict[str, DepositCheckResponse]:
+    """Status of the caller's deposits, in flight or credited, that this incoming tx funded.
+
+    Keyed by deposit_id, each value is what GET /deposits/status/{deposit_id} returns. One tx
+    can fund several deposits (one per asset). The dictionary is empty until the transfer has been
+    claimed by POST /deposits/check.
+    """
+    tx = _normalise_hex(tx_hash)
+    try:
+        statuses = await get_deposit_processor().get_statuses_by_tx_hash(tx, beneficiary.lower())
+    except Exception:
+        logger.exception("Failed to check deposit statuses for tx %s", tx)
+        raise HTTPException(status_code=500, detail="Failed to check deposit status")
+    return {i: DepositCheckResponse(**status) for i, status in statuses.items()}
 
 
 @router.post("/onramp/intent", response_model=OnRampRecord)

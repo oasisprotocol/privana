@@ -408,6 +408,16 @@ async def test_safe_gas_price_edge_signals(engine):
         await engine._get_safe_gas_price(w3, 8453)
 
 
+def test_a_finished_deposit_keeps_its_own_token_id(engine):
+    _plan(engine)
+    record = engine.get_record_by_deposit_id("0x" + "22" * 32)
+    engine._save_deposits(record)
+
+    entry = _finished(engine, record)
+
+    assert entry["token_id"] == record.token_id_hex
+
+
 def test_persist_error_skips_record_with_broadcast_sweep_tx(engine):
     """A broadcast sweep tx must never be flagged as terminally errored."""
     deposit_id_hex = "0x" + "dd" * 32
@@ -1247,17 +1257,9 @@ async def test_credited_transfers_are_never_claimed_again(engine, mock_accountin
     assert second.record.amount == 5 * 10**6
     # The record is gone, the deposits file still maps the deposit to its incoming txes.
     assert engine.get_record_by_deposit_id(first.deposit_id_hex) is None
-    entry = engine.get_finished_deposit(first.deposit_id_hex, first.beneficiary)
+    entry = _finished(engine, first)
     assert entry["incoming_txes"] == [{**t, "kyt": "clean"} for t in first.incoming_txes]
-    assert engine.get_finished_deposit(first.deposit_id_hex, "0x" + "ee" * 20) is None
-    # Both deposits are found by an incoming tx hash: credited from the deposits file, in flight
-    # from the record. Not for another beneficiary.
-    for claimed in (first, second.record):
-        tx_hash = claimed.incoming_txes[0]["tx_hash"]
-        assert engine.get_deposit_ids_by_tx_hash(tx_hash, first.beneficiary) == [
-            claimed.deposit_id_hex
-        ]
-        assert engine.get_deposit_ids_by_tx_hash(tx_hash, "0x" + "ee" * 20) == []
+    assert entry["token_id"] == first.token_id_hex
 
 
 @pytest.mark.asyncio
@@ -1394,9 +1396,11 @@ async def test_one_tx_funding_an_address_twice_is_one_deposit_of_both_transfers(
 
     assert [t["amount"] for t in claim.record.incoming_txes] == [1000 * 10**6, 3 * 10**6, 4 * 10**6]
     assert claim.record.amount == 1007 * 10**6
-    assert engine.get_deposit_ids_by_tx_hash(tx_hash, claim.record.beneficiary) == [
-        claim.record.deposit_id_hex
-    ]
+
+
+def _finished(engine, record) -> dict:
+    """The deposits file entry of a finished deposit."""
+    return dict(engine.finished_deposits(record.beneficiary))[record.deposit_id_hex.lower()]
 
 
 def _tx_hash(n: int) -> str:
@@ -1441,7 +1445,7 @@ async def test_rotated_addresses_share_history_but_scan_independently(
     assert list(tmp_path.glob("deposits_*.json")) == [
         tmp_path / f"deposits_{'22' * 32}_{'bb' * 20}.json"
     ]
-    entries = {key: entry for key, _, entry in engine.finished_deposits(owner)}
+    entries = dict(engine.finished_deposits(owner))
     assert entries[first.deposit_id_hex]["sweep_tx_hash"]
     assert entries[second.record.deposit_id_hex]["incoming_txes"][0]["kyt"] == "flagged"
     # The second cursor is now ahead. The original address still has its own cursor
@@ -1487,7 +1491,7 @@ async def test_only_clean_txes_are_swept_and_held_ones_are_never_claimed_again(
 
     assert _signed(mock_accounting, "erc20")["amount"] == 1000 * 10**6
     assert _credits(mock_accounting) == [(_id_bytes(claim.record), 1000 * 10**6)]
-    entry = engine.get_finished_deposit(claim.record.deposit_id_hex, claim.record.beneficiary)
+    entry = _finished(engine, claim.record)
     assert [t["kyt"] for t in entry["incoming_txes"]] == ["clean", "flagged"]
     assert (await _claim(engine, "erc20")).status is BalanceClaimStatus.NONE
 
@@ -1567,9 +1571,6 @@ async def test_a_deposit_waiting_on_kyt_takes_in_later_transfers_and_passes_on_p
 
     (successor,) = engine._records()
     assert [t["tx_hash"] for t in successor.incoming_txes] == [_tx_hash(2)]
-    assert engine.get_deposit_ids_by_tx_hash(_tx_hash(2), successor.beneficiary) == [
-        successor.deposit_id_hex
-    ]
 
     # A later transfer joins the successor; its pending tx, behind the cursor, stays in it.
     chain.deposit(7 * 10**6, native=False, block=chain.head - FINALITY_DEPTH + 1)
@@ -1598,7 +1599,7 @@ async def test_with_every_tx_held_nothing_is_funded_and_a_later_deposit_is_claim
     mock_accounting.generate_gas_funding_tx.assert_not_called()
     mock_accounting.credit_deposit.assert_not_called()
     assert engine.get_record_by_deposit_id(claim.record.deposit_id_hex) is None
-    entry = engine.get_finished_deposit(claim.record.deposit_id_hex, claim.record.beneficiary)
+    entry = _finished(engine, claim.record)
     assert [t["kyt"] for t in entry["incoming_txes"]] == ["review"]
 
     chain.deposit(3 * 10**6, native=False, block=START_HEAD + 1)
