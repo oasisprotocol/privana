@@ -508,7 +508,7 @@ def test_deposit_status_of_a_finished_deposit(
         incoming_txes=incoming_txes,
         created_at=1700000000.75,
     )
-    engine._save_scan(TOKEN_ID_HEX, finished.deposit_address, 7, finished=finished)
+    engine._save_deposits(TOKEN_ID_HEX, finished.deposit_address, 7, finished=finished)
 
     client = _make_authed_client(monkeypatch)
     response = client.get(f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}")
@@ -520,7 +520,7 @@ def test_deposit_status_of_a_finished_deposit(
     assert body["amount"] == amount
     assert body["timestamp"] == 1700000000
     assert body["incoming_txes"] == [{**t, "amount": str(t["amount"])} for t in incoming_txes]
-    engine._save_record(finished)  # crash between saving the scan and deleting the record
+    engine._save_record(finished)  # crash between saving the deposit and deleting the record
     assert client.get("/v1/accounting/deposits").json() == [{**body, "token_id": TOKEN_ID_HEX}]
 
 
@@ -538,7 +538,7 @@ def test_deposit_status_hides_another_users_credit(monkeypatch, tmp_path) -> Non
         deposit_id_hex=DEPOSIT_ID_HEX,
         incoming_txes=[],
     )
-    engine._save_scan(TOKEN_ID_HEX, credited.deposit_address, 7, finished=credited)
+    engine._save_deposits(TOKEN_ID_HEX, credited.deposit_address, 7, finished=credited)
 
     client = _make_authed_client(monkeypatch)
     assert client.get(f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}").status_code == 404
@@ -582,7 +582,7 @@ def test_deposit_ids_by_tx_lists_every_deposit_of_the_caller_the_tx_funded(
             deposit_id_hex=deposit_id_hex,
             incoming_txes=[incoming_tx],
         )
-        engine._save_scan(token_id_hex, deposit_address, 7, finished=credited)
+        engine._save_deposits(token_id_hex, deposit_address, 7, finished=credited)
         if deposit_id_hex == "0x" + "01" * 32:
             engine._save_record(credited)  # a credit that stopped before deleting its record
 
@@ -619,7 +619,7 @@ def test_deposits_lists_only_the_callers_active_deposits(monkeypatch, tmp_path) 
         )
         engine._save_record(record)
         if n == 2:
-            engine._save_scan(TOKEN_ID_HEX, record.deposit_address, 7, finished=record)
+            engine._save_deposits(TOKEN_ID_HEX, record.deposit_address, 7, finished=record)
 
     url = "/v1/accounting/deposits"
     client = _make_client()

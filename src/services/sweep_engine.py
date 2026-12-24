@@ -25,10 +25,9 @@ State machine per deposit (one record per token and deposit address, with a rand
       - SWEPT → retry credit (idempotent via DepositAlreadyProcessed).
     A final reverted sweep deletes the record; the next claim sweeps the same transfers.
 
-Each claim sweeps the transfers to the deposit address since the last credited sweep, up to
-a block finality_depth below the head, and saves them on the record. A per-token and address
-scan file keeps the last block a credited sweep covered, so no transfer is swept twice, and
-the incoming txes of each credited deposit for /deposits/status after the record is gone.
+Each claim saves finalized transfers to the deposit address on the sweep record.
+The deposits file for each token and address tracks the last block covered so no transfer
+is swept twice. It keeps the details of credited and failed deposits after cleanup.
 
 State persisted to JSON files so sweeps survive ROFL restarts.
 """
@@ -474,22 +473,19 @@ class SweepEngine:
         record.error = error
         self._save_record(record)
 
-    def _scan_path(self, token_id_hex: str, deposit_address: str) -> Path:
+    def _deposits_path(self, token_id_hex: str, deposit_address: str) -> Path:
         token = token_id_hex.lower().removeprefix("0x")
         address = deposit_address.lower().removeprefix("0x")
-        return self._state_dir / f"scan_{token}_{address}.json"
+        return self._state_dir / f"deposits_{token}_{address}.json"
 
-    def _load_scan(self, token_id_hex: str, deposit_address: str) -> dict:
-        """Scan file of this token and address: ``scanned_to_block``, the last block a finished
-        deposit covered, and ``deposits`` with the beneficiary, incoming txes and source chain
-        ``sweep_tx_hash`` (None if no tx passed KYT) of each finished deposit_id. Empty before
-        one."""
-        path = self._scan_path(token_id_hex, deposit_address)
+    def _load_deposits(self, token_id_hex: str, deposit_address: str) -> dict:
+        """Read the scan cursor and finished deposits for this token and address."""
+        path = self._deposits_path(token_id_hex, deposit_address)
         if not path.exists():
             return {}
         return json.loads(path.read_text())
 
-    def _save_scan(
+    def _save_deposits(
         self,
         token_id_hex: str,
         deposit_address: str,
@@ -499,10 +495,10 @@ class SweepEngine:
         """Move the cursor to ``block`` and keep the incoming txes of the ``finished`` deposit,
         and its sweep tx hash if it was swept; not its txes KYT is still deciding, which move to
         a deposit of their own."""
-        scan = self._load_scan(token_id_hex, deposit_address)
+        history = self._load_deposits(token_id_hex, deposit_address)
         if block is not None:
-            scan["scanned_to_block"] = block
-        deposits = scan.setdefault("deposits", {})
+            history["scanned_to_block"] = block
+        deposits = history.setdefault("deposits", {})
         if finished is not None:
             deposits[finished.deposit_id_hex.lower()] = {
                 "beneficiary": finished.beneficiary,
@@ -512,9 +508,9 @@ class SweepEngine:
                     t for t in finished.incoming_txes if t.get("kyt") != KytVerdict.PENDING
                 ],
             }
-        path = self._scan_path(token_id_hex, deposit_address)
+        path = self._deposits_path(token_id_hex, deposit_address)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(scan))
+        tmp.write_text(json.dumps(history))
         os.replace(str(tmp), str(path))
 
     def active_deposits(self, beneficiary: str) -> Iterator[SweepRecord]:
@@ -522,19 +518,23 @@ class SweepEngine:
             if record.beneficiary.lower() == beneficiary.lower():
                 yield record
 
+    def _deposit_files(self) -> Iterator[tuple[str, dict]]:
+        """Yield each file's token ID and finished deposits, keyed by deposit ID."""
+        for path in self._state_dir.glob("deposits_*.json"):
+            token_id = "0x" + path.stem.split("_")[1]
+            yield token_id, json.loads(path.read_text()).get("deposits", {})
+
     def finished_deposits(self, beneficiary: str) -> Iterator[tuple[str, str, dict]]:
         """Yield deposit ID, token ID and saved metadata for this beneficiary."""
-        for path in self._state_dir.glob("scan_*.json"):
-            token_id = "0x" + path.stem.split("_")[1]
-            for deposit_id, entry in json.loads(path.read_text()).get("deposits", {}).items():
+        for token_id, deposits in self._deposit_files():
+            for deposit_id, entry in deposits.items():
                 if entry["beneficiary"].lower() == beneficiary.lower():
                     yield deposit_id, token_id, entry
 
     def get_finished_deposit(self, deposit_id_hex: str, beneficiary: str) -> dict | None:
         """Local metadata of a finished deposit of ``beneficiary``, if this ROFL kept it."""
-        for path in self._state_dir.glob("scan_*.json"):
-            credited = json.loads(path.read_text()).get("deposits", {})
-            entry = credited.get(deposit_id_hex.lower())
+        for _, deposits in self._deposit_files():
+            entry = deposits.get(deposit_id_hex.lower())
             if entry is not None:
                 if entry["beneficiary"].lower() != beneficiary.lower():
                     return None
@@ -555,7 +555,7 @@ class SweepEngine:
             for deposit_id, _, entry in self.finished_deposits(beneficiary)
             if any(t["tx_hash"].lower() == tx_hash for t in entry["incoming_txes"])
         )
-        # A credit saves the scan entry before it deletes the record: both can be on disk.
+        # A credit saves the finished deposit before it deletes the record: both can be on disk.
         return list(dict.fromkeys(deposit_ids))
 
     async def _get_balance(
@@ -601,18 +601,18 @@ class SweepEngine:
         token_address: Optional[str],
         from_block: int,
         to_block: int,
-        scan: Optional[dict] = None,
+        history: Optional[dict] = None,
     ) -> list[dict]:
         """Transfers of the asset out of ``deposit_address`` in [from_block, to_block], oldest
-        first, without the sweeps saved in ``scan``: emergency withdraws, or with no scan also
-        sweeps."""
+        first. Exclude known sweeps so only emergency withdrawals remain when the deposit
+        history is complete."""
         params = _transfer_query(chain_id, token_address, from_block, to_block)
         params["fromAddress"] = deposit_address
         # Not only the last one: a successor can be swept before the cursor passes the sweep of
         # the deposit it came from.
         our_sweeps = {
             (deposit.get("sweep_tx_hash") or "").lower()
-            for deposit in (scan or {}).get("deposits", {}).values()
+            for deposit in (history or {}).get("deposits", {}).values()
         }
         return [
             {"tx_hash": transfer["hash"], "block": int(transfer["blockNum"], 16)}
@@ -654,7 +654,7 @@ class SweepEngine:
         """Schedule a sweep of the transfers of one asset to a deposit address.
 
         Only transfers ``finality_depth`` blocks deep and at or above the minimum deposit are
-        claimed, so a reorg can't drop one after it was saved, and each comes once: the scan
+        claimed, so a reorg can't drop one after it was saved, and each comes once: the deposits
         file starts the next claim after the last finished deposit.
         """
         in_flight = self.get_record(token_id_hex, deposit_address)
@@ -667,11 +667,11 @@ class SweepEngine:
 
         w3 = self._get_web3(chain_id)
         to_block = await w3.eth.get_block_number() - get_finality_depth(chain_id)
-        scan = self._load_scan(token_id_hex, deposit_address)
-        scanned = scan.get("scanned_to_block")
+        history = self._load_deposits(token_id_hex, deposit_address)
+        scanned = history.get("scanned_to_block")
         sent: list[dict] = []
         if scanned is None:
-            # No scan file (first claim or storage was lost): start after the address's last
+            # No deposits file (first claim or storage was lost): start after the address's last
             # outgoing transfer.
             sent = await self._collect_outgoing_txes(
                 w3, chain_id, deposit_address, token_address, 0, to_block
@@ -684,7 +684,7 @@ class SweepEngine:
         incoming_txes = await self._collect_incoming_txes(
             w3, chain_id, deposit_address, token_address, from_block, to_block
         )
-        # With no scan file, a tx an unfinished deposit claimed may have left in ``sent``.
+        # With no deposits file, a tx an unfinished deposit claimed may have left in ``sent``.
         withdraws = sent + await self._collect_outgoing_txes(
             w3,
             chain_id,
@@ -692,7 +692,7 @@ class SweepEngine:
             token_address,
             from_block,
             to_block,
-            scan,
+            history,
         )
         if withdraws:
             # Some funds left the address via emergency withdraw. Transfers up to that withdraw's
@@ -707,7 +707,7 @@ class SweepEngine:
 
         # No await from here to the save, so no other claim can schedule the same asset
         # meanwhile.
-        if self._load_scan(token_id_hex, deposit_address) != scan:
+        if self._load_deposits(token_id_hex, deposit_address) != history:
             # A sweep was credited while we read: these transfers may be in it.
             return BalanceClaim(BalanceClaimStatus.NONE)
 
@@ -858,7 +858,7 @@ class SweepEngine:
                     record.amount,
                     [t["tx_hash"] for t in record.incoming_txes],
                 )
-                self._save_scan(
+                self._save_deposits(
                     record.token_id_hex,
                     record.deposit_address,
                     record.scanned_to_block or None,
@@ -885,11 +885,11 @@ class SweepEngine:
         as it is, or stays finished."""
         pending = [t for t in record.incoming_txes if t.get("kyt") == KytVerdict.PENDING]
         successor_id = _to_hex(Web3.keccak(hexstr=record.deposit_id_hex))
-        scan = self._load_scan(record.token_id_hex, record.deposit_address)
+        history = self._load_deposits(record.token_id_hex, record.deposit_address)
         if (
             not pending
             or self._record_path(successor_id).exists()
-            or successor_id.lower() in scan.get("deposits", {})
+            or successor_id.lower() in history.get("deposits", {})
         ):
             return
         self._save_record(
@@ -918,7 +918,7 @@ class SweepEngine:
         The clean ones are swept as soon as there is one, and the amount becomes their sum; txes
         still pending then move to a deposit of their own once it is credited. With no clean
         tx, the deposit waits while any is pending (a claim meanwhile adds new transfers to it),
-        and otherwise ends here: the scan file keeps its txes and moves past them, and the
+        and otherwise ends here: the deposits file keeps its txes and moves past them, and the
         record is deleted.
         """
         if not record.incoming_txes:
@@ -970,7 +970,7 @@ class SweepEngine:
             return False
         if amount == 0:
             logger.info("No clean tx in %s; nothing swept", record.deposit_id_hex)
-            self._save_scan(
+            self._save_deposits(
                 record.token_id_hex,
                 record.deposit_address,
                 record.scanned_to_block,
@@ -1103,7 +1103,7 @@ class SweepEngine:
         # pre-fee balance.
         amount = record.amount
         if amount is None:
-            # Claimed before transfers were saved on the record: claim again from the scan.
+            # Claimed before transfers were saved on the record: claim again from the saved cursor.
             self._delete_record(record.deposit_id_hex)
             raise ValueError(f"Sweep {record.deposit_id_hex} has no claimed transfers; claim again")
         # A withdraw since the claim may have taken claimed transfers, leaving held funds in
@@ -1129,7 +1129,7 @@ class SweepEngine:
             record.token_address,
             record.scanned_to_block + 1,
             head,
-            self._load_scan(record.token_id_hex, deposit_address),
+            self._load_deposits(record.token_id_hex, deposit_address),
         )
         if withdraws:
             self._delete_record(record.deposit_id_hex)
