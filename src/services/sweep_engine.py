@@ -475,6 +475,7 @@ class SweepEngine:
         self._save_record(record)
 
     def _scan_path(self, token_id_hex: str, deposit_address: str) -> Path:
+        """Compose scan filename from token_id and deposit_address."""
         token = token_id_hex.lower().removeprefix("0x")
         address = deposit_address.lower().removeprefix("0x")
         return self._state_dir / f"scan_{token}_{address}.json"
@@ -506,6 +507,7 @@ class SweepEngine:
         if finished is not None:
             deposits[finished.deposit_id_hex.lower()] = {
                 "beneficiary": finished.beneficiary,
+                "token_id": finished.token_id_hex.lower(),
                 "sweep_tx_hash": finished.sweep_tx_hash,
                 "incoming_txes": [
                     t for t in finished.incoming_txes if t.get("kyt") != KytVerdict.PENDING
@@ -515,38 +517,6 @@ class SweepEngine:
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(scan))
         os.replace(str(tmp), str(path))
-
-    def get_finished_deposit(self, deposit_id_hex: str, beneficiary: str) -> dict | None:
-        """Local metadata of a finished deposit of ``beneficiary``, if this ROFL kept it."""
-        for path in self._state_dir.glob("scan_*.json"):
-            credited = json.loads(path.read_text()).get("deposits", {})
-            entry = credited.get(deposit_id_hex.lower())
-            if entry is not None:
-                if entry["beneficiary"].lower() != beneficiary.lower():
-                    return None
-                return entry
-        return None
-
-    def get_deposit_ids_by_tx_hash(self, tx_hash: str, beneficiary: str) -> list[str]:
-        """deposit_ids of the beneficiary's in-flight and credited deposits with this incoming
-        tx: one tx can fund several of them."""
-        tx_hash = tx_hash.lower()
-        beneficiary = beneficiary.lower()
-        deposit_ids = [
-            record.deposit_id_hex
-            for record in self._records()
-            if record.beneficiary.lower() == beneficiary
-            and any(t["tx_hash"].lower() == tx_hash for t in record.incoming_txes)
-        ]
-        for path in self._state_dir.glob("scan_*.json"):
-            credited = json.loads(path.read_text()).get("deposits", {})
-            for deposit_id_hex, entry in credited.items():
-                if entry["beneficiary"].lower() == beneficiary and any(
-                    t["tx_hash"].lower() == tx_hash for t in entry["incoming_txes"]
-                ):
-                    deposit_ids.append(deposit_id_hex)
-        # A credit saves the scan entry before it deletes the record: both can be on disk.
-        return list(dict.fromkeys(deposit_ids))
 
     async def _get_balance(
         self, w3: AsyncWeb3, token_address: Optional[str], holder: str, block="latest"
