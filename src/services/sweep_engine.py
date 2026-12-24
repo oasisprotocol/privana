@@ -473,16 +473,15 @@ class SweepEngine:
         record.error = error
         self._save_record(record)
 
-    @staticmethod
-    def _beneficiary_key(beneficiary: str) -> str:
-        # The address is used in both filenames and glob patterns.
+    def _beneficiary_dir(self, beneficiary: str) -> Path:
+        # Strict validation keeps the folder inside the state dir.
         if not Web3.is_address(beneficiary):
             raise ValueError("Invalid deposit beneficiary")
-        return beneficiary.lower().removeprefix("0x")
+        return self._state_dir / beneficiary.lower().removeprefix("0x")
 
     def _deposits_path(self, token_id_hex: str, beneficiary: str) -> Path:
         token = token_id_hex.lower().removeprefix("0x")
-        return self._state_dir / f"deposits_{token}_{self._beneficiary_key(beneficiary)}.json"
+        return self._beneficiary_dir(beneficiary) / f"deposits_{token}.json"
 
     def _load_deposits(self, token_id_hex: str, beneficiary: str) -> dict:
         """Finished deposits and scan cursors keyed by deposit address."""
@@ -511,6 +510,7 @@ class SweepEngine:
             ],
         }
         path = self._deposits_path(finished.token_id_hex, finished.beneficiary)
+        path.parent.mkdir(exist_ok=True)
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(addresses))
         os.replace(str(tmp), str(path))
@@ -522,8 +522,7 @@ class SweepEngine:
 
     def finished_deposits(self, beneficiary: str) -> Iterator[tuple[str, dict]]:
         """Yield deposit ID and saved metadata of this beneficiary's finished deposits."""
-        owner = self._beneficiary_key(beneficiary)
-        for path in self._state_dir.glob(f"deposits_*_{owner}.json"):
+        for path in self._beneficiary_dir(beneficiary).glob("deposits_*.json"):
             for history in json.loads(path.read_text()).values():
                 yield from history["deposits"].items()
 
