@@ -88,6 +88,7 @@ class DepositProcessor:
         resp: Dict = {
             "status": status,
             "deposit_id": record.deposit_id_hex,
+            "timestamp": int(record.created_at),
             "amount": None if record.amount is None else str(record.amount),
             "token_id": record.token_id_hex,
             "incoming_txes": [{**t, "amount": str(t["amount"])} for t in record.incoming_txes],
@@ -272,6 +273,7 @@ class DepositProcessor:
         status = {
             "status": "credited",
             "deposit_id": deposit_id_hex,
+            "timestamp": finished.get("created_at"),
             "incoming_txes": [{**t, "amount": str(t["amount"])} for t in txes],
         }
         credited = [t for t in txes if t.get("kyt") not in (KytVerdict.FLAGGED, KytVerdict.REVIEW)]

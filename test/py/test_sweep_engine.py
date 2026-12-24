@@ -18,7 +18,6 @@ from fake_chain import (
     SWEEP_FEE,
     AwaitableValue,
     attach_chain,
-    block_timestamp,
     settle,
 )
 from web3 import Web3
@@ -131,12 +130,9 @@ def _serve_deposit(w3, amount, block=1):
         "from": "0x" + "cc" * 20,
         "blockNum": hex(block),
         "rawContract": {"value": hex(amount)},
-        "metadata": {"blockTimestamp": block_timestamp(block)},
     }
 
     async def transfers(_method, params):
-        if "toAddress" in params[0]:
-            assert params[0]["withMetadata"] is True
         return {"result": {"transfers": [] if "fromAddress" in params[0] else [transfer]}}
 
     w3.provider.make_request = AsyncMock(side_effect=transfers)
@@ -538,7 +534,6 @@ async def test_claim_schedules_the_transfers_with_their_amount(engine):
             "from_address": "0x" + "cc" * 20,
             "amount": 9_000_000,
             "block": 1,
-            "timestamp": 1,
         }
     ]
     assert claim.record.scanned_to_block == 1000 - get_finality_depth(84532)

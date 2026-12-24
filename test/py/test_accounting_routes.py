@@ -506,6 +506,7 @@ def test_deposit_status_of_a_finished_deposit(
         token_id_hex=TOKEN_ID_HEX,
         deposit_id_hex=DEPOSIT_ID_HEX,
         incoming_txes=incoming_txes,
+        created_at=1700000000.75,
     )
     engine._save_scan(TOKEN_ID_HEX, finished.deposit_address, 7, finished=finished)
 
@@ -517,9 +518,8 @@ def test_deposit_status_of_a_finished_deposit(
     assert body["status"] == status
     assert body["deposit_id"] == DEPOSIT_ID_HEX
     assert body["amount"] == amount
-    assert body["incoming_txes"] == [
-        {**t, "amount": str(t["amount"]), "timestamp": None} for t in incoming_txes
-    ]
+    assert body["timestamp"] == 1700000000
+    assert body["incoming_txes"] == [{**t, "amount": str(t["amount"])} for t in incoming_txes]
     engine._save_record(finished)  # crash between saving the scan and deleting the record
     assert client.get("/v1/accounting/deposits").json() == [{**body, "token_id": TOKEN_ID_HEX}]
 
@@ -602,7 +602,6 @@ def test_deposits_lists_only_the_callers_active_deposits(monkeypatch, tmp_path) 
         "from_address": "0x" + "cd" * 20,
         "amount": 5,
         "block": 7,
-        "timestamp": 1700000000,
         "kyt": "pending",
     }
     for n, beneficiary in enumerate([BENEFICIARY, "0x" + "ee" * 20], start=1):
@@ -616,6 +615,7 @@ def test_deposits_lists_only_the_callers_active_deposits(monkeypatch, tmp_path) 
             token_id_hex=TOKEN_ID_HEX,
             deposit_id_hex="0x" + f"{n:02x}" * 32,
             incoming_txes=[tx],
+            created_at=1700000000.75,
         )
         engine._save_record(record)
         if n == 2:
@@ -629,6 +629,7 @@ def test_deposits_lists_only_the_callers_active_deposits(monkeypatch, tmp_path) 
     (deposit,) = response.json()
     assert deposit["status"] == "pending"
     assert deposit["deposit_id"] == "0x" + "01" * 32
+    assert deposit["timestamp"] == 1700000000
     assert deposit["incoming_txes"] == [{**tx, "amount": "5"}]
 
 

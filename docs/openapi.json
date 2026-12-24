@@ -372,6 +372,18 @@
             "title": "Status",
             "type": "string"
           },
+          "timestamp": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Time the deposit sweep was created, in Unix seconds.",
+            "title": "Timestamp"
+          },
           "token_id": {
             "anyOf": [
               {
@@ -443,18 +455,6 @@
             ],
             "description": "KYT verdict: null until the tx is sent to KYT, pending until KYT decides. Only clean transactions are swept; flagged and review ones stay at the deposit address for an emergency withdraw.",
             "title": "Kyt"
-          },
-          "timestamp": {
-            "anyOf": [
-              {
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "description": "Block time in Unix seconds, if available.",
-            "title": "Timestamp"
           },
           "tx_hash": {
             "title": "Tx Hash",

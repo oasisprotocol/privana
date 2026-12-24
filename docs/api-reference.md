@@ -169,8 +169,9 @@ each incoming tx tells which were not. A transfer that moved to the next deposit
 
 `GET /deposits` lists the caller's active and finished deposits kept in local ROFL storage.
 Each uses the same response as `GET /deposits/status/{deposit_id}`, without a live finality lookup.
+The deposit's `timestamp` is the time its sweep was created in Unix seconds, or null if unknown.
 A credited deposit can include flagged incoming transactions. Check each entry's `kyt` verdict
-in `incoming_txes`. Its `timestamp` is the block time in Unix seconds, or null when unavailable.
+in `incoming_txes`.
 
 Native sweeps are paid for by the operator: gas is funded to the deposit address for each claim,
 and whatever it leaves behind stays at the address and is never credited.
