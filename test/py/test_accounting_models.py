@@ -5,6 +5,8 @@ from pydantic import ValidationError
 
 from src.models.accounting import (
     CreateOnRampSessionRequest,
+    LockFundsRequest,
+    WithdrawalRequest,
     WithdrawFromLockRequest,
 )
 
@@ -23,6 +25,24 @@ def test_onramp_quote_default_accepts_optional_positive_numbers(amount) -> None:
 def test_onramp_quote_default_rejects_nonpositive_nonfinite_and_coerced_values(amount) -> None:
     with pytest.raises(ValidationError):
         CreateOnRampSessionRequest(transaction_id="intent", default_crypto_amount=amount)
+
+
+@pytest.mark.parametrize(
+    "model, field, other_fields",
+    [
+        (
+            LockFundsRequest,
+            "expiry",
+            {"service_address": "0x" + "11" * 20, "token_id": "0xdeadbeef", "nonce": 0},
+        ),
+        (WithdrawalRequest, "nonce", {"token_id": "0xdeadbeef"}),
+        (WithdrawFromLockRequest, "nonce", {"to_address": "0x" + "11" * 20, "lock_id": 1}),
+    ],
+)
+def test_rejects_oversized_expiry_and_nonces(model, field, other_fields) -> None:
+    with pytest.raises(ValidationError) as exc:
+        model.model_validate({**other_fields, "amount": 1, "signature": "abcd", field: 2**256})
+    assert exc.value.errors()[0]["loc"] == (field,)
 
 
 def test_withdraw_from_lock_request_parses_amount_and_normalizes_signature() -> None:
