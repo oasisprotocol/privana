@@ -18,7 +18,7 @@ PRIVATE_READ_AUTH = PrivateReadAuth(token=b"\x00" * 65, user_address="0x" + "bb"
 @pytest.fixture
 def mock_sweep_engine(tmp_path):
     engine = AsyncMock()
-    engine._state_dir = tmp_path  # no scan files: nothing has finished
+    engine._state_dir = tmp_path  # no deposits files: nothing has finished
     engine.get_record_by_deposit_id = MagicMock(return_value=None)
     engine.persist_error = MagicMock()
     record = MagicMock(

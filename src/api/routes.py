@@ -522,6 +522,15 @@ async def check_deposit(
         raise HTTPException(status_code=500, detail="Internal error") from exc
 
 
+@router.get("/deposits", response_model=list[DepositCheckResponse])
+async def get_deposits(
+    response: Response, beneficiary: str = Depends(_require_caller)
+) -> list[dict]:
+    """List the caller's active and finished deposits from local storage."""
+    response.headers.update(no_store_headers())
+    return get_deposit_processor().get_deposits(beneficiary)
+
+
 @router.get("/deposits/status/{deposit_id}", response_model=DepositCheckResponse)
 async def get_deposit_status(
     deposit_id: str,

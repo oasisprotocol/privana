@@ -506,8 +506,9 @@ def test_deposit_status_of_a_finished_deposit(
         token_id_hex=TOKEN_ID_HEX,
         deposit_id_hex=DEPOSIT_ID_HEX,
         incoming_txes=incoming_txes,
+        created_at=1700000000.75,
     )
-    engine._save_scan(TOKEN_ID_HEX, finished.deposit_address, 7, finished=finished)
+    engine._save_deposits(finished)
 
     client = _make_authed_client(monkeypatch)
     response = client.get(f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}")
@@ -518,7 +519,10 @@ def test_deposit_status_of_a_finished_deposit(
     assert body["deposit_id"] == DEPOSIT_ID_HEX
     assert body["token_id"] == TOKEN_ID_HEX
     assert body["amount"] == amount
+    assert body["timestamp"] == 1700000000
     assert body["incoming_txes"] == [{**t, "amount": str(t["amount"])} for t in incoming_txes]
+    engine._save_record(finished)  # crash between saving the deposit and deleting the record
+    assert client.get("/v1/accounting/deposits").json() == [body]
 
 
 def test_deposit_status_hides_another_users_credit(monkeypatch, tmp_path) -> None:
@@ -535,7 +539,7 @@ def test_deposit_status_hides_another_users_credit(monkeypatch, tmp_path) -> Non
         deposit_id_hex=DEPOSIT_ID_HEX,
         incoming_txes=[],
     )
-    engine._save_scan(TOKEN_ID_HEX, credited.deposit_address, 7, finished=credited)
+    engine._save_deposits(credited)
 
     client = _make_authed_client(monkeypatch)
     assert client.get(f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}").status_code == 404
@@ -579,11 +583,20 @@ def test_deposit_statuses_by_tx_list_every_deposit_of_the_caller_the_tx_funded(
             deposit_id_hex=deposit_id_hex,
             incoming_txes=[incoming_tx],
         )
-        engine._save_scan(token_id_hex, deposit_address, 7, finished=credited)
+        engine._save_deposits(credited)
         if deposit_id_hex == "0x" + "01" * 32:
             engine._save_record(credited)  # a credit that stopped before deleting its record
 
+    # None of the caller's lookups should open an unrelated beneficiary's file.
+    (tmp_path / ("ff" * 20)).mkdir()
+    (tmp_path / ("ff" * 20) / f"deposits_{'11' * 32}.json").write_text("invalid JSON")
     client = _make_authed_client(monkeypatch)
+    history = client.get("/v1/accounting/deposits").json()
+    assert sorted((d["deposit_id"], d["token_id"]) for d in history) == [
+        (deposit_id, token) for _, token, owner, deposit_id in deposits if owner == BENEFICIARY
+    ]
+    second_id = deposits[1][3]
+    assert client.get(f"/v1/accounting/deposits/status/{second_id}").json()["status"] == "credited"
     response = client.get(f"/v1/accounting/deposits/status-by-tx/{incoming_tx['tx_hash']}")
 
     assert response.status_code == 200
@@ -602,9 +615,52 @@ def test_deposit_statuses_by_tx_list_every_deposit_of_the_caller_the_tx_funded(
     assert response.status_code == 404
 
 
+def test_deposits_lists_only_the_callers_active_deposits(monkeypatch, tmp_path) -> None:
+    engine = _status_processor(monkeypatch, tmp_path)
+    tx = {
+        "tx_hash": "0x" + "ab" * 32,
+        "from_address": "0x" + "cd" * 20,
+        "amount": 5,
+        "block": 7,
+        "kyt": "pending",
+    }
+    for n, beneficiary in enumerate([BENEFICIARY, "0x" + "ee" * 20], start=1):
+        record = SweepRecord(
+            deposit_address="0x" + f"{n:02x}" * 20,
+            chain_id=84532,
+            state=SweepState.SCHEDULED,
+            beneficiary=beneficiary,
+            chain_type="evm",
+            version=0,
+            token_id_hex=TOKEN_ID_HEX,
+            deposit_id_hex="0x" + f"{n:02x}" * 32,
+            incoming_txes=[tx],
+            created_at=1700000000.75,
+        )
+        engine._save_record(record)
+        if n == 2:
+            engine._save_deposits(record)
+
+    url = "/v1/accounting/deposits"
+    client = _make_client()
+    assert client.get(url).status_code == 401
+    response = client.get(url, headers={"X-SIWE-Token": _siwe_token(monkeypatch, valid_for=60)})
+    assert response.headers["cache-control"] == "no-store"
+    (deposit,) = response.json()
+    assert deposit["status"] == "pending"
+    assert deposit["deposit_id"] == "0x" + "01" * 32
+    assert deposit["timestamp"] == 1700000000
+    assert deposit["incoming_txes"] == [{**tx, "amount": "5"}]
+    other_users = client.get(
+        f"/v1/accounting/deposits/status/{'0x' + '02' * 32}",
+        headers={"X-SIWE-Token": _siwe_token(monkeypatch, valid_for=60)},
+    )
+    assert other_users.status_code == 404
+
+
 def test_each_credited_deposit_of_a_shared_tx_reports_its_own_token(monkeypatch, tmp_path) -> None:
     """One tx funds deposits of several tokens, addresses and users. Each credited deposit,
-    found by the shared tx or by its own id, reports the token of its own scan file, never one
+    found by the shared tx or by its own id, reports its own token, never one
     of another deposit that shares the tx, and nothing of another user's shows."""
     engine = _status_processor(monkeypatch, tmp_path)
     native, usdc, link = TOKEN_ID_HEX, "0x" + "22" * 32, "0x" + "33" * 32
@@ -635,7 +691,7 @@ def test_each_credited_deposit_of_a_shared_tx_reports_its_own_token(monkeypatch,
             deposit_id_hex=deposit_id,
             incoming_txes=txes,
         )
-        engine._save_scan(token, address, 8, finished=credited)
+        engine._save_deposits(credited)
 
     client = _make_authed_client(monkeypatch)
     by_tx = client.get(f"/v1/accounting/deposits/status-by-tx/{shared['tx_hash']}").json()

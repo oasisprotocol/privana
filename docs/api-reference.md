@@ -78,6 +78,7 @@ POST /auth/token {grant_type=authorization_code, code, code_verifier, …}
 |---|---|---|
 | `POST /deposits/address` | required | `Authorization: Bearer …` or `X-SIWE-Token` |
 | `POST /deposits/check` | required | same |
+| `GET /deposits` | required | same |
 | `GET /deposits/status/{id}` | required | same |
 | `GET /deposits/status-by-tx/{tx_hash}` | required | same |
 | `POST /funds/withdraw-from-lock` | required | same |
@@ -168,6 +169,14 @@ address for an emergency withdraw. A deposit with no `clean` tx ends as `error`.
 `credited` doesn't mean every claimed transfer was credited: `amount` is what was, and the `kyt` of
 each incoming tx tells which were not. A transfer that moved to the next deposit is no longer in
 `incoming_txes`; find its new deposit with `GET /deposits/status-by-tx/{tx_hash}`.
+
+`GET /deposits` lists the caller's active and finished deposits kept in local ROFL storage.
+Each uses the same response as `GET /deposits/status/{deposit_id}`, without a live finality lookup.
+After a crash, a deposit listed as `credited` can still be `pending` by its id until recovery
+finishes.
+The deposit's `timestamp` is the time its sweep was created in Unix seconds, or null if unknown.
+A credited deposit can include flagged incoming transactions. Check each entry's `kyt` verdict
+in `incoming_txes`.
 
 Native sweeps are paid for by the operator: gas is funded to the deposit address for each claim,
 and whatever it leaves behind stays at the address and is never credited.

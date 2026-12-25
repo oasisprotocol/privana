@@ -13,7 +13,6 @@ the ROFL HTTP proxy timeout (~30s). Clients poll GET /deposits/status/{key}.
 """
 
 import asyncio
-import json
 import logging
 from typing import Dict
 
@@ -89,6 +88,7 @@ class DepositProcessor:
         resp: Dict = {
             "status": status,
             "deposit_id": record.deposit_id_hex,
+            "timestamp": int(record.created_at),
             "amount": None if record.amount is None else str(record.amount),
             "token_id": record.token_id_hex,
             "incoming_txes": [{**t, "amount": str(t["amount"])} for t in record.incoming_txes],
@@ -210,20 +210,26 @@ class DepositProcessor:
         incoming tx funded, by deposit_id. One tx can fund several, one per asset. ``tx_hash`` and
         ``beneficiary`` are lowercase."""
         statuses = {}
-        for record in self._sweep._records():
-            if record.beneficiary.lower() == beneficiary and any(
-                t["tx_hash"].lower() == tx_hash for t in record.incoming_txes
-            ):
+        # All read before the first await: a deposit finishing meanwhile must not go missing.
+        for record in list(self._sweep.active_deposits(beneficiary)):
+            if any(t["tx_hash"].lower() == tx_hash for t in record.incoming_txes):
                 statuses[record.deposit_id_hex] = await self._sweep_status(record)
 
-        for path in self._sweep._state_dir.glob("scan_*.json"):
-            credited = json.loads(path.read_text()).get("deposits", {})
-            for deposit_id_hex, entry in credited.items():
-                if entry["beneficiary"].lower() == beneficiary and any(
-                    t["tx_hash"].lower() == tx_hash for t in entry["incoming_txes"]
-                ):
-                    statuses[deposit_id_hex] = self._finished_status(deposit_id_hex, entry)
+        for deposit_id, entry in self._sweep.finished_deposits(beneficiary):
+            if any(t["tx_hash"].lower() == tx_hash for t in entry["incoming_txes"]):
+                statuses[deposit_id] = self._finished_status(deposit_id, entry)
         return statuses
+
+    def get_deposits(self, beneficiary: str) -> list[Dict]:
+        """Every active and finished deposit of the beneficiary. A finished one can still have its
+        record on disk after a crash: the finished entry wins."""
+        deposits = {
+            record.deposit_id_hex.lower(): self._active_status(record)
+            for record in self._sweep.active_deposits(beneficiary)
+        }
+        for deposit_id, entry in self._sweep.finished_deposits(beneficiary):
+            deposits[deposit_id] = self._finished_status(deposit_id, entry)
+        return list(deposits.values())
 
     async def get_status(self, deposit_id_hex: str, beneficiary: str) -> Dict | None:
         """The status of the deposit's sweep record, else of the finished deposit: credited, or
@@ -235,17 +241,13 @@ class DepositProcessor:
             return await self._sweep_status(record)
 
         # deposit ids are public in the credit event, so only the beneficiary's own deposit counts
-        for path in self._sweep._state_dir.glob("scan_*.json"):
-            credited = json.loads(path.read_text()).get("deposits", {})
-            entry = credited.get(deposit_id_hex.lower())
-            if entry is not None:
-                if entry["beneficiary"].lower() != beneficiary.lower():
-                    return None
+        for deposit_id, entry in self._sweep.finished_deposits(beneficiary):
+            if deposit_id == deposit_id_hex.lower():
                 return self._finished_status(deposit_id_hex, entry)
         return None
 
-    async def _sweep_status(self, record: SweepRecord) -> Dict:
-        """Status of a deposit that still has its sweep record."""
+    def _active_status(self, record: SweepRecord) -> Dict:
+        """Status of a deposit that still has its sweep record, without a chain read."""
         if record.error and not record.sweep_tx_hash:
             return self._deposit_response("error", record, detail=record.error)
         if record.error:
@@ -255,18 +257,24 @@ class DepositProcessor:
                 record.deposit_id_hex,
                 record.sweep_tx_hash,
             )
-        status = self._deposit_response("pending", record)
-        progress = await self._sweep.get_finality_progress(record)
-        if progress is not None:
-            status["finality"] = progress._asdict()
+        return self._deposit_response("pending", record)
+
+    async def _sweep_status(self, record: SweepRecord) -> Dict:
+        """Status of a deposit that still has its sweep record, with its finality progress."""
+        status = self._active_status(record)
+        if status["status"] == "pending":
+            progress = await self._sweep.get_finality_progress(record)
+            if progress is not None:
+                status["finality"] = progress._asdict()
         return status
 
     def _finished_status(self, deposit_id_hex: str, entry: Dict) -> Dict:
-        """Status of a finished deposit from its scan file entry."""
+        """Status of a finished deposit from its deposits file entry."""
         txes = entry["incoming_txes"]
         status = {
             "status": "credited",
             "deposit_id": deposit_id_hex,
+            "timestamp": entry["created_at"],
             "token_id": entry["token_id"],
             "incoming_txes": [{**t, "amount": str(t["amount"])} for t in txes],
         }
