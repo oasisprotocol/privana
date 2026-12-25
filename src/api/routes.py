@@ -78,6 +78,7 @@ from src.models.accounting import (
 from src.models.private_read import PrivateReadAuth
 from src.services import onramp as onramp_service
 from src.services.accounting_contract import (
+    ChainReadError,
     SubmissionOutcomeUnknownError,
     SubmissionResult,
     get_accounting_contract_service,
@@ -487,7 +488,17 @@ async def get_deposit_address(
         raise HTTPException(status_code=500, detail="Failed to get deposit address") from exc
 
 
-@router.post("/deposits/check", response_model=list[DepositCheckResponse])
+@router.post(
+    "/deposits/check",
+    response_model=list[DepositCheckResponse],
+    responses={
+        202: {
+            "model": list[DepositCheckResponse],
+            "description": "A sweep was started or is in progress",
+        },
+        503: {"description": "A chain can't be read and no deposit is in flight"},
+    },
+)
 async def check_deposit(
     payload: DepositCheckRequest,
     response: Response,
@@ -496,7 +507,8 @@ async def check_deposit(
     """Claim funds that arrived at the caller's deposit address.
 
     Returns the in-flight deposits as pending statuses: 202 when a sweep was started or is
-    in progress, 200 with an empty list when there is none.
+    in progress, 200 with an empty list when there is none, 503 when there may be one but a
+    chain can't be read.
     Clients poll GET /deposits/status/{deposit_id} for completion.
     """
     try:
@@ -517,6 +529,8 @@ async def check_deposit(
     except ValueError as exc:
         logger.warning("Deposit check rejected: %s", exc)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ChainReadError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         logger.exception("Failed to process deposit")
         raise HTTPException(status_code=500, detail="Internal error") from exc
@@ -1567,7 +1581,11 @@ async def siwe_login(
     )
 
 
-@router.get("/tokens", response_model=TokenListResponse)
+@router.get(
+    "/tokens",
+    response_model=TokenListResponse,
+    responses={503: {"description": "Sapphire can't be read"}},
+)
 async def list_tokens() -> TokenListResponse:
     """List all registered tokens."""
     try:
@@ -1575,21 +1593,30 @@ async def list_tokens() -> TokenListResponse:
         return TokenListResponse(tokens=[TokenInfoResponse(**t) for t in tokens])
     except Exception as exc:
         logger.exception("Failed to list tokens")
-        raise HTTPException(status_code=500, detail="Failed to list tokens") from exc
+        raise HTTPException(status_code=503, detail="Failed to list tokens") from exc
 
 
-@router.get("/tokens/{token_id}", response_model=TokenInfoResponse)
+@router.get(
+    "/tokens/{token_id}",
+    response_model=TokenInfoResponse,
+    responses={
+        404: {"description": "The token is not registered"},
+        503: {"description": "Sapphire can't be read"},
+    },
+)
 async def get_token_info(token_id: str) -> TokenInfoResponse:
     """Get information about a registered token."""
 
     try:
         result = await _service.get_token_info(token_id)
-        return TokenInfoResponse(**result)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except Exception as exc:
+    except ChainReadError as exc:
         logger.exception("Failed to get token info")
-        raise HTTPException(status_code=500, detail="Failed to retrieve token info") from exc
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="Token is not registered")
+    return TokenInfoResponse(**result)
 
 
 # JWT-related Pydantic models

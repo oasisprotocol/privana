@@ -18,12 +18,13 @@ import logging
 from typing import Dict
 
 from web3 import Web3
+from web3.exceptions import ContractLogicError, MismatchedABI
 
 from src.clients.kyt import KytVerdict
 from src.config import load_settings
 from src.config.chain_config import CHAIN_CONFIGS
 from src.models.private_read import PrivateReadAuth
-from src.services.accounting_contract import get_accounting_contract_service
+from src.services.accounting_contract import ChainReadError, get_accounting_contract_service
 from src.services.sweep_engine import (
     BalanceClaimStatus,
     DepositAccountingProtocol,
@@ -117,8 +118,17 @@ class DepositProcessor:
 
         Raises:
             ValueError: If the ``token_id`` is not a configured token.
+            ChainReadError: If the deposit address can't be read, or a token's check failed
+                and no deposit is in flight.
         """
-        deposit_address = await self._accounting.get_deposit_address("evm", version, auth.token)
+        try:
+            deposit_address = await self._accounting.get_deposit_address("evm", version, auth.token)
+        except (ContractLogicError, MismatchedABI):
+            # Retrying won't help: the contract refused the token, or version is no uint256.
+            raise
+        except Exception as exc:
+            logger.exception("Failed to read the deposit address")
+            raise ChainReadError("Failed to read the deposit address") from exc
 
         token_ids = load_settings().token_infos
         if token_id is not None:
@@ -135,9 +145,11 @@ class DepositProcessor:
             return_exceptions=True,
         )
         deposits = []
+        failed = False
         for key, result in zip(token_ids, results):
             if isinstance(result, BaseException):
                 logger.warning("Skipping token %s for address %s: %s", key, deposit_address, result)
+                failed = True
                 continue
             deposit, new_sweep = result
             if deposit is not None:
@@ -147,6 +159,8 @@ class DepositProcessor:
                 self._background_tasks.add(task)
                 task.add_done_callback(self._background_tasks.discard)
 
+        if failed and not deposits:
+            raise ChainReadError("Could not check every token for deposits")
         return deposits
 
     async def _check_and_schedule_deposit(
