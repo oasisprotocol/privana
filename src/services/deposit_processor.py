@@ -85,17 +85,14 @@ class DepositProcessor:
             )
 
     @staticmethod
-    def _deposit_response(status: str, record: SweepRecord, detail: str | None = None) -> Dict:
-        resp: Dict = {
+    def _deposit_response(status: str, record: SweepRecord) -> Dict:
+        return {
             "status": status,
             "deposit_id": record.deposit_id_hex,
             "amount": None if record.amount is None else str(record.amount),
             "token_id": record.token_id_hex,
             "incoming_txes": [{**t, "amount": str(t["amount"])} for t in record.incoming_txes],
         }
-        if detail is not None:
-            resp["detail"] = detail
-        return resp
 
     async def check_and_schedule_deposits(
         self,
@@ -203,7 +200,7 @@ class DepositProcessor:
             )
         except Exception as exc:
             logger.exception("Background sweep failed for deposit_id=%s", deposit_id_hex)
-            self._sweep.persist_error(deposit_id_hex, str(exc))
+            self._sweep.persist_error(deposit_id_hex, exc)
 
     async def get_statuses_by_tx_hash(self, tx_hash: str, beneficiary: str) -> Dict[str, Dict]:
         """The status of each of the beneficiary's deposits, in flight or credited, that the
@@ -247,7 +244,7 @@ class DepositProcessor:
     async def _sweep_status(self, record: SweepRecord) -> Dict:
         """Status of a deposit that still has its sweep record."""
         if record.error and not record.sweep_tx_hash:
-            return self._deposit_response("error", record, detail=record.error)
+            return self._deposit_response("error", record)
         if record.error:
             logger.warning(
                 "Sweep record has error after sweep tx broadcast; returning pending status: "
@@ -274,7 +271,7 @@ class DepositProcessor:
         if credited:
             status["amount"] = str(sum(t["amount"] for t in credited))
         elif txes:
-            status.update(status="error", detail="No transfer passed KYT")
+            status["status"] = "error"
         return status
 
     async def get_finality_progress(

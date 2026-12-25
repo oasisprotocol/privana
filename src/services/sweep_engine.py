@@ -454,8 +454,8 @@ class SweepEngine:
         except ValueError:
             return
 
-    def persist_error(self, deposit_id_hex: str, error: str) -> None:
-        """Mark a sweep record as failed (public API for DepositProcessor).
+    def persist_error(self, deposit_id_hex: str, error: Exception) -> None:
+        """Mark a sweep as failed without storing the provider's error message.
 
         Keep recoverable records with a signed sweep or a pending gas funding.
         """
@@ -471,7 +471,7 @@ class SweepEngine:
                 error,
             )
             return
-        record.error = error
+        record.error = type(error).__name__
         self._save_record(record)
 
     def _scan_path(self, token_id_hex: str, deposit_address: str) -> Path:
@@ -770,12 +770,12 @@ class SweepEngine:
             record = self.get_record_by_deposit_id(deposit_id_hex)
             if record is None:
                 return
-            if record.state in (
-                SweepState.SCHEDULED,
-                SweepState.GAS_FUNDED,
-            ) and not await self._screen(record):
-                return
             try:
+                if record.state in (
+                    SweepState.SCHEDULED,
+                    SweepState.GAS_FUNDED,
+                ) and not await self._screen(record):
+                    return
                 if not await self._is_mined(record):
                     async with self._get_address_lock(record.deposit_address, record.chain_id):
                         # Re-read under the lock: the record may have changed while waiting.
@@ -834,7 +834,10 @@ class SweepEngine:
                 raise
             except Exception:
                 logger.exception(
-                    "Sweep failed for %s on chain %d", record.deposit_address, record.chain_id
+                    "Sweep failed for deposit_id=%s at %s on chain %d",
+                    deposit_id_hex,
+                    record.deposit_address,
+                    record.chain_id,
                 )
                 raise
 
@@ -1328,7 +1331,7 @@ class SweepEngine:
                 record.chain_id,
             )
         except Exception as exc:
-            self.persist_error(record.deposit_id_hex, str(exc))
+            self.persist_error(record.deposit_id_hex, exc)
 
     async def _run_recovery_loop(self) -> None:
         """Run a recovery pass at startup and then every SWEEP_RECOVERY_INTERVAL seconds."""

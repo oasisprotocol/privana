@@ -470,6 +470,40 @@ def _status_processor(monkeypatch, tmp_path) -> SweepEngine:
     return engine
 
 
+def test_deposit_status_omits_error_from_existing_sweep(monkeypatch, tmp_path) -> None:
+    engine = _status_processor(monkeypatch, tmp_path)
+    tx_hash = "0x" + "ab" * 32
+    engine._save_record(
+        SweepRecord(
+            deposit_address="0x" + "aa" * 20,
+            chain_id=84532,
+            state=SweepState.SCHEDULED,
+            beneficiary=BENEFICIARY,
+            chain_type="evm",
+            version=0,
+            token_id_hex=TOKEN_ID_HEX,
+            deposit_id_hex=DEPOSIT_ID_HEX,
+            incoming_txes=[
+                {"tx_hash": tx_hash, "from_address": "0x" + "cd" * 20, "amount": 1, "block": 7}
+            ],
+            error="RPC failed at https://rpc.invalid/v2/old-key",
+        )
+    )
+
+    client = _make_authed_client(monkeypatch)
+    response = client.get(f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "error"
+    assert "detail" not in body
+    assert "old-key" not in response.text
+
+    by_tx = client.get(f"/v1/accounting/deposits/status-by-tx/{tx_hash}")
+    assert by_tx.status_code == 200
+    assert by_tx.json() == {DEPOSIT_ID_HEX: body}
+
+
 @pytest.mark.parametrize(
     "verdicts, status, amount",
     [
@@ -517,8 +551,13 @@ def test_deposit_status_of_a_finished_deposit(
     assert body["status"] == status
     assert body["deposit_id"] == DEPOSIT_ID_HEX
     assert body["token_id"] == TOKEN_ID_HEX
+    assert "detail" not in body
     assert body["amount"] == amount
     assert body["incoming_txes"] == [{**t, "amount": str(t["amount"])} for t in incoming_txes]
+
+    by_tx = client.get(f"/v1/accounting/deposits/status-by-tx/{incoming_txes[0]['tx_hash']}")
+    assert by_tx.status_code == 200
+    assert by_tx.json() == {DEPOSIT_ID_HEX: body}
 
 
 def test_deposit_status_hides_another_users_credit(monkeypatch, tmp_path) -> None:

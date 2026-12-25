@@ -163,7 +163,14 @@ waiting deposit. Privana automatically marks transfers from senders listed in
 `KYT_EXEMPT_ACCOUNTS` for that chain as `clean`. These transfers do not count toward
 the hourly screening limit.
 Only `clean` ones are swept and credited; `flagged` and `review` ones stay at the deposit
-address for an emergency withdraw. A deposit with no `clean` tx ends as `error`.
+address for an emergency withdraw.
+
+Deposit records returned by `POST /deposits/check`, `GET /deposits/status/{deposit_id}` and
+`GET /deposits/status-by-tx/{tx_hash}` omit the `detail` field, even on `error`.
+Check the `kyt` verdicts in `incoming_txes`. If no transfer is `clean` and at least one is
+`pending`, the deposit stays `pending`. If the list is non-empty and every transfer is
+`flagged` or `review`, no transfer passed KYT and the deposit ends as `error`.
+For other errors, report the `deposit_id`.
 
 `credited` doesn't mean every claimed transfer was credited: `amount` is what was, and the `kyt` of
 each incoming tx tells which were not. A transfer that moved to the next deposit is no longer in

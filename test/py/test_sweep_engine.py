@@ -6,6 +6,7 @@ without hitting real chains.
 
 import asyncio
 import itertools
+from json import JSONDecodeError
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -416,6 +417,25 @@ def test_a_finished_deposit_keeps_its_own_token_id(engine):
     assert entry["token_id"] == record.token_id_hex
 
 
+@pytest.mark.asyncio
+async def test_recovery_logs_the_deposit_id_and_screening_failure(engine, kyt_provider, caplog):
+    _plan(engine)
+    deposit_id = "0x" + "22" * 32
+    record = engine.get_record_by_deposit_id(deposit_id)
+    kyt_provider.verdicts[record.incoming_txes[0]["tx_hash"]] = KytVerdict.FLAGGED
+    engine._scan_path(record.token_id_hex, record.deposit_address).write_text("{")
+
+    await engine.resume_incomplete_sweeps()
+
+    assert engine.get_record_by_deposit_id(deposit_id).error == "JSONDecodeError"
+    assert any(
+        record.exc_info
+        and record.exc_info[0] is JSONDecodeError
+        and deposit_id in record.getMessage()
+        for record in caplog.records
+    )
+
+
 def test_persist_error_skips_record_with_broadcast_sweep_tx(engine):
     """A broadcast sweep tx must never be flagged as terminally errored."""
     deposit_id_hex = "0x" + "dd" * 32
@@ -432,7 +452,7 @@ def test_persist_error_skips_record_with_broadcast_sweep_tx(engine):
     )
     engine._save_record(record)
 
-    engine.persist_error(deposit_id_hex, "receipt polling timed out")
+    engine.persist_error(deposit_id_hex, TimeoutError())
 
     stored = engine.get_record_by_deposit_id(deposit_id_hex)
     assert stored is not None
@@ -454,11 +474,11 @@ def test_persist_error_marks_record_without_sweep_tx(engine):
     )
     engine._save_record(record)
 
-    engine.persist_error(deposit_id_hex, "gas funding failed")
+    engine.persist_error(deposit_id_hex, RuntimeError("gas funding failed"))
 
     stored = engine.get_record_by_deposit_id(deposit_id_hex)
     assert stored is not None
-    assert stored.error == "gas funding failed"
+    assert stored.error == "RuntimeError"
 
 
 def _same_address_record(deposit_id_hex: str, token_id_hex: str) -> SweepRecord:
@@ -502,9 +522,9 @@ def test_persist_error_targets_only_its_deposit(engine):
     engine._save_record(_same_address_record(ID_A, TOKEN_A))
     engine._save_record(_same_address_record(ID_B, TOKEN_B))
 
-    engine.persist_error(ID_A, "gas funding failed")
+    engine.persist_error(ID_A, RuntimeError("gas funding failed"))
 
-    assert engine.get_record_by_deposit_id(ID_A).error == "gas funding failed"
+    assert engine.get_record_by_deposit_id(ID_A).error == "RuntimeError"
     assert engine.get_record_by_deposit_id(ID_B).error is None
 
 
@@ -606,7 +626,7 @@ async def test_claim_does_not_replace_a_record_when_a_sweep_takes_the_lock_mid_c
 
     with patch.object(engine, "_get_web3", return_value=w3):
         failed = (await engine.claim_balance(**args)).record
-        engine.persist_error(failed.deposit_id_hex, "gas funding failed")
+        engine.persist_error(failed.deposit_id_hex, RuntimeError("gas funding failed"))
         with patch.object(engine, "_get_balance", balance_read_while_sweep_starts):
             retry = await engine.claim_balance(**args)
     lock.release()
@@ -633,7 +653,7 @@ async def test_claim_reschedules_a_record_that_failed_before_broadcast(engine):
     )
     with patch.object(engine, "_get_web3", return_value=w3):
         failed = (await engine.claim_balance(**args)).record
-        engine.persist_error(failed.deposit_id_hex, "gas funding failed")
+        engine.persist_error(failed.deposit_id_hex, RuntimeError("gas funding failed"))
         retry = await engine.claim_balance(**args)
 
         assert retry.status is BalanceClaimStatus.STARTED
@@ -1363,10 +1383,10 @@ async def test_a_funding_from_an_earlier_pass_is_counted_once_at_its_own_amount(
 async def test_a_deposit_with_pending_funding_is_not_reclaimed(engine, chain, monkeypatch):
     monkeypatch.setattr(gas_tank, "FUNDING_WAIT_SECONDS", 0)
     record = _funded_record(engine, chain, 0)
-    engine.persist_error(record.deposit_id_hex, "RPC timeout")
+    engine.persist_error(record.deposit_id_hex, TimeoutError())
 
     await engine.sweep(_id_bytes(record))
-    engine.persist_error(record.deposit_id_hex, "RPC timeout")
+    engine.persist_error(record.deposit_id_hex, TimeoutError())
     claim = await _claim(engine, "native")
     await settle()
 
@@ -1589,7 +1609,7 @@ async def test_a_claim_never_replaces_a_record_a_task_is_driving(engine, chain, 
     leave two records sweeping the same transfers."""
     kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.PENDING
     claim = await _claim(engine, "erc20")
-    engine.persist_error(claim.record.deposit_id_hex, "RPC timeout")
+    engine.persist_error(claim.record.deposit_id_hex, TimeoutError())
     chain.deposit(5 * 10**6, native=False, block=START_HEAD + 1)
     await chain.advance(START_HEAD + 1 + FINALITY_DEPTH)
 
@@ -1614,13 +1634,13 @@ def test_only_txes_kyt_is_deciding_pass_to_one_successor(engine):
 
     engine._save_pending_as_successor(record)
     successor = next(r for r in engine._records() if r.deposit_id_hex != record.deposit_id_hex)
-    engine.persist_error(successor.deposit_id_hex, "RPC timeout")  # progress since
+    engine.persist_error(successor.deposit_id_hex, TimeoutError())  # progress since
     engine._save_pending_as_successor(record)
     engine._delete_record(record.deposit_id_hex)
 
     (kept,) = engine._records()
     assert [t["tx_hash"] for t in kept.incoming_txes] == ["0x" + "03" * 32]
-    assert kept.error == "RPC timeout"
+    assert kept.error == "TimeoutError"
 
 
 def test_a_finished_successor_is_not_saved_again(engine):
@@ -1723,7 +1743,7 @@ async def test_a_claim_that_stops_early_keeps_the_record_it_would_replace(engine
     """A failed record is deleted only once its replacement is saved: a claim that finds funds
     missing leaves it as it is."""
     claim = await _claim(engine, "erc20")
-    engine.persist_error(claim.record.deposit_id_hex, "RPC timeout")
+    engine.persist_error(claim.record.deposit_id_hex, TimeoutError())
     chain.token -= 1  # funds missing that no withdraw explains
 
     assert (await _claim(engine, "erc20")).status is BalanceClaimStatus.NONE

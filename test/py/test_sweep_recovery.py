@@ -533,10 +533,8 @@ async def test_recovery_loop_resumes_scheduled_record(state_dir, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_recovery_loop_persists_error_for_scheduled_record(state_dir, monkeypatch):
-    """Persistent resume failures must set record.error so user retries can cleanup."""
-    monkeypatch.setattr(sweep_engine_module, "SWEEP_RECOVERY_INTERVAL", 0.01)
-
+async def test_recovery_persists_error_for_scheduled_record(state_dir):
+    """Even a timeout with no message must mark the record as failed so a user can retry."""
     record = SweepRecord(
         deposit_address="0x" + "aa" * 20,
         chain_id=84532,
@@ -556,20 +554,13 @@ async def test_recovery_loop_persists_error_for_scheduled_record(state_dir, monk
         chain_rpc_urls={84532: "https://fake"},
         state_dir=state_dir,
     )
-    engine.sweep = AsyncMock(side_effect=RuntimeError("gas tank empty"))
+    engine.sweep = AsyncMock(side_effect=TimeoutError())
 
-    engine.start_recovery_loop()
-    try:
-        for _ in range(100):
-            if engine.sweep.called:
-                break
-            await asyncio.sleep(0.01)
-    finally:
-        await engine.stop_recovery_loop()
+    await engine.resume_incomplete_sweeps()
 
     persisted = engine.get_record_by_deposit_id("0x" + "22" * 32)
     assert persisted is not None
-    assert persisted.error == "gas tank empty"
+    assert persisted.error == "TimeoutError"
 
 
 @pytest.mark.asyncio
@@ -600,7 +591,7 @@ async def test_persist_error_does_not_overwrite_a_signed_sweep(state_dir):
         state_dir=state_dir,
     )
 
-    engine.persist_error(record.deposit_id_hex, "boom")
+    engine.persist_error(record.deposit_id_hex, RuntimeError("boom"))
 
     persisted = engine.get_record_by_deposit_id("0x" + "22" * 32)
     assert persisted is not None
