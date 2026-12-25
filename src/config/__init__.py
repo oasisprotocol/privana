@@ -9,14 +9,33 @@ from dotenv import load_dotenv
 from eth_abi import encode
 from web3 import Web3
 
+from src.clients.web3_provider import redact_urls
 from src.models.types import Settings
 
 load_dotenv()
+
+
+class _RedactingFormatter(logging.Formatter):
+    """Mask URLs after formatting so exception tracebacks are covered too."""
+
+    def __init__(self, formatter: logging.Formatter | None) -> None:
+        super().__init__()
+        self._formatter = formatter or logging.Formatter()
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_urls(self._formatter.format(record))
+
+
+def redact_log_urls(logger: logging.Logger) -> None:
+    for handler in logger.handlers:
+        handler.setFormatter(_RedactingFormatter(handler.formatter))
+
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
 )
+redact_log_urls(logging.getLogger())
 
 
 _settings: Optional[Settings] = None

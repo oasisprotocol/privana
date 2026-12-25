@@ -660,13 +660,19 @@ class DepositIncomingTx(BaseModel):
 
 
 class DepositCheckResponse(BaseModel):
-    """Response for deposit check status."""
+    """Deposit status returned by check, status and status-by-tx. Errors omit the detail field."""
 
-    status: Literal["credited", "pending", "error", "none"]
+    status: Literal["credited", "pending", "error", "none"] = Field(
+        description=(
+            "Check the kyt verdicts in incoming_txes. If no transfer is clean and at least one "
+            "is pending, the deposit stays pending. If the list is non-empty and every transfer "
+            "is flagged or review, no transfer passed KYT and the deposit ends as error. "
+            "For other errors, report the deposit_id."
+        ),
+    )
     deposit_id: str | None = None
     amount: str | None = None
     token_id: str | None = None
-    detail: str | None = None
     incoming_txes: list[DepositIncomingTx] = Field(
         default_factory=list,
         description=(

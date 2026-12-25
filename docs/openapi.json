@@ -308,7 +308,7 @@
         "type": "object"
       },
       "DepositCheckResponse": {
-        "description": "Response for deposit check status.",
+        "description": "Deposit status returned by check, status and status-by-tx. Errors omit the detail field.",
         "properties": {
           "amount": {
             "anyOf": [
@@ -332,17 +332,6 @@
             ],
             "title": "Deposit Id"
           },
-          "detail": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Detail"
-          },
           "finality": {
             "anyOf": [
               {
@@ -363,6 +352,7 @@
             "type": "array"
           },
           "status": {
+            "description": "Check the kyt verdicts in incoming_txes. If no transfer is clean and at least one is pending, the deposit stays pending. If the list is non-empty and every transfer is flagged or review, no transfer passed KYT and the deposit ends as error. For other errors, report the deposit_id.",
             "enum": [
               "credited",
               "pending",
