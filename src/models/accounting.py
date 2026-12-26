@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from enum import IntEnum
 from typing import ClassVar, Literal, Optional
 
@@ -103,25 +103,31 @@ def _normalise_currency_code(value: str | None) -> str | None:
     return value.strip().lower()
 
 
-def _parse_int_amount(value: int | str | float) -> int:
-    """Parse amount from int, string, or scientific notation.
+_UINT256_LIMIT = 1 << 256
 
-    For string inputs, tries direct int conversion first to preserve precision
-    for large integers. Uses Decimal for scientific notation or decimal strings
-    to avoid float precision loss.
+
+def _parse_int_amount(value: int | str | float) -> int:
+    """Parse an integer, decimal or scientific-notation value.
+
+    Parse integer strings directly and use Decimal for decimal or scientific
+    notation to avoid float precision loss. Truncate fractional values toward
+    zero. Each field enforces its own lower bound.
     """
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        return int(value)
-    if isinstance(value, str):
-        value = value.strip()
-        # Try direct int conversion first (preserves precision for large ints)
-        # Use Decimal for scientific notation or decimals to preserve precision
-        if "e" in value.lower() or "." in value:
-            return int(Decimal(value))
-        return int(value)
-    return int(value)
+    number: int | float | Decimal
+    if isinstance(value, (int, float)):
+        number = value
+    elif isinstance(value, str):
+        try:
+            number = Decimal(value) if "." in value or "e" in value or "E" in value else int(value)
+        except InvalidOperation as exc:
+            raise ValueError("Invalid decimal value") from exc
+    else:
+        raise ValueError("Expected a number or numeric string")
+
+    # Compare before int() expands the exponent, including for negative inputs.
+    if not -_UINT256_LIMIT < number < _UINT256_LIMIT:
+        raise ValueError("Value outside uint256 range")
+    return int(number)
 
 
 class DepositQuoteRequest(BaseModel):

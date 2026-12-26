@@ -11,6 +11,7 @@ from web3.exceptions import ContractCustomError
 
 import src.api.routes as routes
 import src.auth.dependencies as auth_dependencies
+import src.main as main
 from src.auth.auth_token_service import AuthTokenService
 from src.config.chain_config import get_finality_depth
 from src.crypto.deoxysii import AEAD
@@ -844,6 +845,53 @@ def test_signed_write_route_maps_unknown_outcome_to_409(monkeypatch, path, metho
 
     assert response.status_code == 409
     assert "outcome is unknown" in response.json()["detail"]
+
+
+def _modify_lock_validation_errors(monkeypatch, fields_json: str) -> list[dict]:
+    mock_service = MagicMock()
+    mock_service.modify_lock = AsyncMock()
+    monkeypatch.setattr(routes, "_service", mock_service)
+
+    response = TestClient(main.app).post(
+        "/v1/accounting/funds/modify-lock",
+        headers={"Content-Type": "application/json"},
+        content=f'{{"lock_id":1,"new_expiry":9999999999,{fields_json}}}',
+    )
+
+    assert response.status_code == 422
+    mock_service.modify_lock.assert_not_called()
+    return response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    "amount_json, expected_input",
+    [('"1e"', "1e"), (str(2**256), 2**256), ("1e309", None)],
+    ids=["malformed-decimal", "uint256-overflow", "float-overflow"],
+)
+def test_modify_lock_rejects_invalid_amount(monkeypatch, amount_json, expected_input) -> None:
+    (error,) = _modify_lock_validation_errors(
+        monkeypatch, f'"amount":{amount_json},"nonce":0,"signature":"0xabcd"'
+    )
+
+    assert error["loc"] == ["body", "amount"]
+    if expected_input is None:
+        assert "input" not in error
+    else:
+        assert error["input"] == expected_input
+
+
+def test_validation_omits_only_input_containing_nonfinite_numbers(monkeypatch) -> None:
+    amount, signature = _modify_lock_validation_errors(
+        monkeypatch, '"amount":{"values":[0,1e309]},"nonce":0,"signature":42'
+    )
+
+    assert amount["loc"] == ["body", "amount"]
+    assert amount["type"] == "value_error"
+    assert "input" not in amount
+
+    assert signature["loc"] == ["body", "signature"]
+    assert signature["type"] == "string_type"
+    assert signature["input"] == 42
 
 
 TRANSFER_BODY = {
