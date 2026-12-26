@@ -249,8 +249,8 @@ Locks are escrow primitives: a user locks funds for a service, and the service c
 | `GET /funds/transfer-locked/nonce/{service}` | — | Fetch nonce for `TransferFromLock` EIP-712 |
 | `POST /funds/transfer-locked` | service | Service consumes part or all of the lock to a destination user (`{user_address, lock_id, to_address, amount, nonce, signature}`) |
 | `POST /funds/withdraw-from-lock` | user (auth) | User withdraws locked funds directly to an external destination (`{to_address, lock_id, amount, nonce, signature}` — the user is resolved from the auth header, not the body) |
-| `POST /funds/unlock` | — | Unlock a single expired lock (`{user_address, lock_id}`, no signature; reverts if not yet expired) |
-| `POST /funds/unlock-all-expired` | — | Unlock every expired lock for a user in one tx |
+| `POST /funds/unlock` | — | Unlock a single lock (`{user_address, lock_id}`). Returns `422` with `InvalidLockId` if the lock is missing or `LockNotExpired` if it still holds funds before expiry. |
+| `POST /funds/unlock-all-expired` | — | Unlock every expired lock for a user in one transaction. Returns `400` without submitting a transaction if there are no expired locks with funds. |
 
 Reads:
 - `GET /funds/locked` (auth) — active locks; optional `?service_address=…` is a **response-side filter only**, not an authorization gate. Service backends should hit the contract's `getServiceLocks(...)` directly with their own SIWE token.
