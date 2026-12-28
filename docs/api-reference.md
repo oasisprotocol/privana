@@ -171,7 +171,7 @@ each incoming tx tells which were not. A transfer that moved to the next deposit
 `incoming_txes`; find its new deposit with `GET /deposits/status-by-tx/{tx_hash}`.
 
 `GET /deposits` lists the caller's active and finished deposits kept in local ROFL storage.
-Each uses the same response as `GET /deposits/status/{deposit_id}`, without a live finality lookup.
+Each uses the same response as `GET /deposits/status/{deposit_id}`.
 After a crash, a deposit listed as `credited` can still be `pending` by its id until recovery
 finishes.
 The deposit's `timestamp` is the time its sweep was created in Unix seconds, or null if unknown.

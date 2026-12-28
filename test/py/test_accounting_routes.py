@@ -788,6 +788,7 @@ def test_deposit_status_reports_confirmations_while_the_sweep_awaits_finality(
         body = client.get(f"/v1/accounting/deposits/status/{DEPOSIT_ID_HEX}").json()
         assert body["status"] == "pending"
         finality.append(body["finality"])
+        assert client.get("/v1/accounting/deposits").json() == [body]
 
     assert finality == [
         {"confirmations": 60, "required": 250},  # Base Sepolia needs 250

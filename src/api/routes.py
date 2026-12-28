@@ -528,7 +528,7 @@ async def get_deposits(
 ) -> list[dict]:
     """List the caller's active and finished deposits from local storage."""
     response.headers.update(no_store_headers())
-    return get_deposit_processor().get_deposits(beneficiary)
+    return await get_deposit_processor().get_deposits(beneficiary)
 
 
 @router.get("/deposits/status/{deposit_id}", response_model=DepositCheckResponse)

@@ -352,7 +352,7 @@
                 "type": "null"
               }
             ],
-            "description": "Pending deposits only, from GET /deposits/status and status-by-tx. Null until the sweep tx is signed, or when the chain can't be read."
+            "description": "Pending deposits only, from GET /deposits, /deposits/status and status-by-tx. Null until the sweep tx is signed, or when the chain can't be read."
           },
           "incoming_txes": {
             "description": "Source chain transactions the deposit claimed; the clean ones add up to amount. Stored inside ROFL storage once the deposit was credited or no tx passed KYT.",

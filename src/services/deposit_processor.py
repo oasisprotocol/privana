@@ -220,16 +220,17 @@ class DepositProcessor:
                 statuses[deposit_id] = self._finished_status(deposit_id, entry)
         return statuses
 
-    def get_deposits(self, beneficiary: str) -> list[Dict]:
+    async def get_deposits(self, beneficiary: str) -> list[Dict]:
         """Every active and finished deposit of the beneficiary. A finished one can still have its
         record on disk after a crash: the finished entry wins."""
-        deposits = {
-            record.deposit_id_hex.lower(): self._active_status(record)
-            for record in self._sweep.active_deposits(beneficiary)
-        }
-        for deposit_id, entry in self._sweep.finished_deposits(beneficiary):
-            deposits[deposit_id] = self._finished_status(deposit_id, entry)
-        return list(deposits.values())
+        # All read before the first await: a deposit finishing meanwhile must not go missing.
+        records = list(self._sweep.active_deposits(beneficiary))
+        finished = dict(self._sweep.finished_deposits(beneficiary))
+        return [
+            await self._sweep_status(record)
+            for record in records
+            if record.deposit_id_hex.lower() not in finished
+        ] + [self._finished_status(deposit_id, entry) for deposit_id, entry in finished.items()]
 
     async def get_status(self, deposit_id_hex: str, beneficiary: str) -> Dict | None:
         """The status of the deposit's sweep record, else of the finished deposit: credited, or
@@ -246,8 +247,8 @@ class DepositProcessor:
                 return self._finished_status(deposit_id_hex, entry)
         return None
 
-    def _active_status(self, record: SweepRecord) -> Dict:
-        """Status of a deposit that still has its sweep record, without a chain read."""
+    async def _sweep_status(self, record: SweepRecord) -> Dict:
+        """Status of a deposit that still has its sweep record."""
         if record.error and not record.sweep_tx_hash:
             return self._deposit_response("error", record, detail=record.error)
         if record.error:
@@ -257,15 +258,10 @@ class DepositProcessor:
                 record.deposit_id_hex,
                 record.sweep_tx_hash,
             )
-        return self._deposit_response("pending", record)
-
-    async def _sweep_status(self, record: SweepRecord) -> Dict:
-        """Status of a deposit that still has its sweep record, with its finality progress."""
-        status = self._active_status(record)
-        if status["status"] == "pending":
-            progress = await self._sweep.get_finality_progress(record)
-            if progress is not None:
-                status["finality"] = progress._asdict()
+        status = self._deposit_response("pending", record)
+        progress = await self._sweep.get_finality_progress(record)
+        if progress is not None:
+            status["finality"] = progress._asdict()
         return status
 
     def _finished_status(self, deposit_id_hex: str, entry: Dict) -> Dict:
