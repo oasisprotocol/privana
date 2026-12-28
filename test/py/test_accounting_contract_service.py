@@ -797,7 +797,7 @@ async def test_withdraw_from_lock_reads_locks_via_confidential_reader() -> None:
 
     from src.services.accounting_contract import TokenContext
 
-    token_ctx = TokenContext(chain_id=84532, token_address=None, is_native=True)
+    token_ctx = TokenContext(chain_id=84532, token_address=None, is_native=True, data=b"")
 
     contract = MagicMock()
     encoder = MagicMock()

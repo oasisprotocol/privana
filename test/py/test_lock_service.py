@@ -198,7 +198,7 @@ class TestRequestWithdrawalSubmission:
         service._locate_withdrawal_index = AsyncMock(return_value=None)
         service.settings.chain_rpc_urls = {84532: "https://example"}
         service._get_token_context = AsyncMock(
-            return_value=TokenContext(chain_id=84532, token_address=None, is_native=True)
+            return_value=TokenContext(chain_id=84532, token_address=None, is_native=True, data=b"")
         )
         service._check_destination_balance = AsyncMock(return_value=None)
         service.rofl_client.submit_tx = AsyncMock(

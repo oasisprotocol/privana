@@ -1,13 +1,14 @@
 """Tests for accounting API routes."""
 
 import time
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from web3 import Web3
-from web3.exceptions import ContractCustomError
+from web3.exceptions import ContractCustomError, MismatchedABI
 
 import src.api.routes as routes
 import src.auth.dependencies as auth_dependencies
@@ -17,7 +18,13 @@ from src.crypto.deoxysii import AEAD
 from src.models.private_read import PrivateReadAuth
 from src.services.accounting_contract import SubmissionOutcomeUnknownError, SubmissionResult
 from src.services.deposit_processor import DepositProcessor
-from src.services.sweep_engine import SweepEngine, SweepRecord, SweepState
+from src.services.sweep_engine import (
+    BalanceClaim,
+    BalanceClaimStatus,
+    SweepEngine,
+    SweepRecord,
+    SweepState,
+)
 
 BENEFICIARY = "0x" + "bb" * 20
 CHECKSUM_BENEFICIARY = Web3.to_checksum_address(BENEFICIARY)
@@ -61,6 +68,42 @@ def _make_transfer_client() -> TestClient:
     app.include_router(routes.router)
     app.dependency_overrides[routes._require_caller] = lambda: BENEFICIARY
     return TestClient(app)
+
+
+_IN_FLIGHT = SimpleNamespace(
+    deposit_id_hex=DEPOSIT_ID_HEX, amount=5, token_id_hex=TOKEN_ID_HEX, incoming_txes=[]
+)
+
+
+@pytest.mark.parametrize(
+    ("deposit_address", "claim", "status_code"),
+    [
+        (SERVICE_ADDRESS, BalanceClaim(BalanceClaimStatus.IN_FLIGHT, _IN_FLIGHT), 202),
+        (SERVICE_ADDRESS, BalanceClaim(BalanceClaimStatus.NONE), 200),
+        (SERVICE_ADDRESS, ConnectionError("source chain unreachable"), 503),
+        (ConnectionError("sapphire unreachable"), None, 503),
+        # The identity check pauses reads with a ValueError, which must not read as a bad request.
+        (ValueError("Accounting reads are paused"), None, 503),
+        # Neither an expired SIWE token nor a version outside uint256 is worth a retry.
+        (ContractCustomError("SiweAuth_Expired"), None, 401),
+        (MismatchedABI("version"), None, 500),
+    ],
+)
+def test_deposit_check_status_codes(monkeypatch, deposit_address, claim, status_code) -> None:
+    token_infos = {TOKEN_ID_HEX: {"chain_id": 84532, "token_address": None}}
+    monkeypatch.setattr(
+        "src.services.deposit_processor.load_settings",
+        lambda: SimpleNamespace(token_infos=token_infos),
+    )
+    processor = DepositProcessor(
+        sweep_engine=MagicMock(claim_balance=AsyncMock(side_effect=[claim])),
+        accounting_service=MagicMock(get_deposit_address=AsyncMock(side_effect=[deposit_address])),
+    )
+    monkeypatch.setattr(routes, "get_deposit_processor", lambda: processor)
+
+    response = _make_authed_client(monkeypatch).post("/v1/accounting/deposits/check", json={})
+
+    assert response.status_code == status_code
 
 
 def test_withdraw_from_lock_route_wires_to_service(monkeypatch) -> None:
