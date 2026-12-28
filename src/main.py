@@ -1,13 +1,16 @@
 """Main entry point for the Accounting Module API."""
 
 import logging
+import math
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -216,6 +219,23 @@ app.add_middleware(SensitiveOnRampAccessLogMiddleware)
 app.include_router(router)
 app.include_router(auth_router)
 app.mount("/static", StaticFiles(directory=Path(__file__).parent / "static"), name="static")
+
+
+def _contains_nonfinite_float(value: object) -> bool:
+    if isinstance(value, dict):
+        return any(map(_contains_nonfinite_float, value.values()))
+    if isinstance(value, list):
+        return any(map(_contains_nonfinite_float, value))
+    return isinstance(value, float) and not math.isfinite(value)
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    # JSON decoding can turn 1e309 into infinity, which a JSON response cannot echo.
+    for error in exc.errors():
+        if _contains_nonfinite_float(error.get("input")):
+            del error["input"]
+    return await request_validation_exception_handler(request, exc)
 
 
 @app.get("/", response_class=HTMLResponse)

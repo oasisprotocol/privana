@@ -1,5 +1,7 @@
 """Tests for _parse_int_amount utility function."""
 
+from decimal import Decimal
+
 import pytest
 
 from src.models.accounting import _parse_int_amount
@@ -80,13 +82,38 @@ class TestParseIntAmount:
         """Test 1.5 ETH expressed as scientific notation."""
         assert _parse_int_amount("1.5e18") == 1500000000000000000
 
-    def test_invalid_string_raises(self):
-        """Test that invalid strings raise an exception."""
-        from decimal import InvalidOperation
-
-        with pytest.raises(InvalidOperation):
-            _parse_int_amount("not a number")
+    @pytest.mark.parametrize("value", ["not a number", "", "12.34.56"])
+    def test_invalid_string_raises(self, value):
         with pytest.raises(ValueError):
-            _parse_int_amount("")
-        with pytest.raises(InvalidOperation):
-            _parse_int_amount("12.34.56")
+            _parse_int_amount(value)
+
+    def test_accepts_uint256_maximum(self):
+        maximum = 2**256 - 1
+        assert _parse_int_amount(str(maximum)) == maximum
+        assert _parse_int_amount(f"{maximum}.9") == maximum
+
+    @pytest.mark.parametrize(
+        "value",
+        [
+            2**256,
+            str(2**256),
+            f"{2**256}.0",
+            float(2**256),
+            float("inf"),
+            float("-inf"),
+            float("nan"),
+        ],
+    )
+    def test_rejects_out_of_range_and_nonfinite_values(self, value):
+        with pytest.raises(ValueError):
+            _parse_int_amount(value)
+
+    @pytest.mark.parametrize("value", ["1e1000", "-1e1000"])
+    def test_oversized_decimal_rejected_before_expansion(self, monkeypatch, value):
+        class NoExpansion(Decimal):
+            def __int__(self) -> int:
+                pytest.fail("Expanded an out-of-range decimal before rejecting it")
+
+        monkeypatch.setattr("src.models.accounting.Decimal", NoExpansion)
+        with pytest.raises(ValueError):
+            _parse_int_amount(value)
