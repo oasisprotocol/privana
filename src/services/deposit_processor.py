@@ -20,6 +20,7 @@ from typing import Dict
 from web3 import Web3
 
 from src.clients.kyt import KytVerdict
+from src.clients.web3_provider import redact_urls
 from src.config import load_settings
 from src.config.chain_config import CHAIN_CONFIGS
 from src.models.private_read import PrivateReadAuth
@@ -203,7 +204,7 @@ class DepositProcessor:
             )
         except Exception as exc:
             logger.exception("Background sweep failed for deposit_id=%s", deposit_id_hex)
-            self._sweep.persist_error(deposit_id_hex, str(exc))
+            self._sweep.persist_error(deposit_id_hex, redact_urls(exc))
 
     async def get_statuses_by_tx_hash(self, tx_hash: str, beneficiary: str) -> Dict[str, Dict]:
         """The status of each of the beneficiary's deposits, in flight or credited, that the
@@ -247,7 +248,8 @@ class DepositProcessor:
     async def _sweep_status(self, record: SweepRecord) -> Dict:
         """Status of a deposit that still has its sweep record."""
         if record.error and not record.sweep_tx_hash:
-            return self._deposit_response("error", record, detail=record.error)
+            # Errors saved before they were redacted can hold an RPC URL with its API key.
+            return self._deposit_response("error", record, detail=redact_urls(record.error))
         if record.error:
             logger.warning(
                 "Sweep record has error after sweep tx broadcast; returning pending status: "

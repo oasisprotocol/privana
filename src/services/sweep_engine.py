@@ -1328,7 +1328,7 @@ class SweepEngine:
                 record.chain_id,
             )
         except Exception as exc:
-            self.persist_error(record.deposit_id_hex, str(exc))
+            self.persist_error(record.deposit_id_hex, redact_urls(exc))
 
     async def _run_recovery_loop(self) -> None:
         """Run a recovery pass at startup and then every SWEEP_RECOVERY_INTERVAL seconds."""

@@ -3,11 +3,20 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from aiohttp import ClientResponseError, RequestInfo
+from multidict import CIMultiDict, CIMultiDictProxy
 from web3 import Web3
+from yarl import URL
 
 from src.models.private_read import PrivateReadAuth
 from src.services.deposit_processor import DepositProcessor
-from src.services.sweep_engine import BalanceClaim, BalanceClaimStatus, SweepRecord, SweepState
+from src.services.sweep_engine import (
+    BalanceClaim,
+    BalanceClaimStatus,
+    SweepEngine,
+    SweepRecord,
+    SweepState,
+)
 
 ONE_ETH = Web3.to_wei(1, "ether")
 FIFTY_USDC = 50 * 10**6
@@ -328,3 +337,40 @@ async def test_without_token_id_skips_a_token_that_fails(
     )
 
     assert result == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed_in", ["background sweep", "recovery", "older version"])
+async def test_a_failed_sweep_never_shows_the_rpc_api_key(tmp_path, failed_in):
+    """An HTTP error of the RPC holds the full URL, and the provider's API key is in its path."""
+    engine = SweepEngine(accounting_service=AsyncMock(), chain_rpc_urls={}, state_dir=str(tmp_path))
+    processor = DepositProcessor(sweep_engine=engine, accounting_service=AsyncMock())
+    record = SweepRecord(
+        deposit_address="0x" + "aa" * 20,
+        chain_id=84532,
+        state=SweepState.SCHEDULED,
+        beneficiary=PRIVATE_READ_AUTH.user_address,
+        chain_type="evm",
+        version=0,
+        token_id_hex=TOKEN_ID,
+        deposit_id_hex="0x" + "77" * 32,
+    )
+    url = URL("https://base-sepolia.g.alchemy.com/v2/SECRET")
+    request = RequestInfo(url, "POST", CIMultiDictProxy(CIMultiDict()), url)
+    error = ClientResponseError(request, (), status=429, message="Too Many Requests")
+    engine.sweep = AsyncMock(side_effect=error)
+    if failed_in == "older version":
+        record.error = str(error)
+    engine._save_record(record)
+
+    if failed_in == "background sweep":
+        await processor._background_sweep(b"\x77" * 32)
+    elif failed_in == "recovery":
+        await engine.resume_incomplete_sweeps()
+    if failed_in != "older version":
+        assert "SECRET" not in engine.get_record_by_deposit_id(record.deposit_id_hex).error
+
+    status = await processor.get_status(record.deposit_id_hex, record.beneficiary)
+    assert status["status"] == "error"
+    assert "Too Many Requests" in status["detail"]
+    assert "SECRET" not in status["detail"]
