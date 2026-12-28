@@ -360,6 +360,21 @@ async def test_native_deposit_on_the_accounting_chain_is_swept_and_credited(
 
 
 @pytest.mark.asyncio
+async def test_background_sweep_persists_only_the_rpc_error_type(processor, engine):
+    node = _single_chain_node(receipts={}, native_balance=TWO_ROSE, deposit=TWO_ROSE)
+    node.eth.get_block.side_effect = ConnectionError("RPC failed at https://rpc.invalid/v2/key")
+
+    with _serve_node(engine, node):
+        [deposit] = await processor.check_and_schedule_deposits(
+            version=0, token_id=Web3.to_hex(NATIVE_TOKEN_ID), auth=PRIVATE_READ_AUTH
+        )
+        await _drain_background_sweeps(processor)
+
+    record = engine.get_record_by_deposit_id(deposit["deposit_id"])
+    assert record.error == "ConnectionError"
+
+
+@pytest.mark.asyncio
 async def test_deposit_below_the_erc20_minimum_is_not_claimed(processor, engine):
     short = ONE_HONOR - 1
     node = _single_chain_node(receipts={}, deposit=short)

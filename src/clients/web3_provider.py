@@ -9,13 +9,13 @@ from web3.types import RPCEndpoint
 _URL_PATTERN = re.compile(r"https?://[^\s'\"]+")
 
 
-def redact_urls(error: BaseException) -> str:
-    """``str(error)`` with every URL masked, for logging.
+def redact_urls(message: BaseException | str) -> str:
+    """Mask URLs in exceptions and rendered log output.
 
     aiohttp HTTP errors (429, 401, ...) embed the full request URL, and provider
     RPC URLs carry API keys in their path.
     """
-    return _URL_PATTERN.sub("<rpc-url>", str(error))
+    return _URL_PATTERN.sub("<redacted-url>", str(message))
 
 
 # Only responses that can never change for a given endpoint. Deliberately NOT

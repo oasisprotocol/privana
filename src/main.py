@@ -17,7 +17,7 @@ from src.auth.auth_token_keys import get_auth_token_key_manager
 from src.auth.client_registry import get_client_registry
 from src.auth.jwt_keys import get_jwt_key_manager
 from src.auth.siwe_config import get_siwe_configs
-from src.config import load_settings
+from src.config import load_settings, redact_log_urls
 from src.services.accounting_contract import get_accounting_contract_service
 from src.services.deposit_processor import get_deposit_processor
 from src.services.gas_price_bootstrap import bootstrap_gas_prices
@@ -41,6 +41,9 @@ _LANDING_HTML: str = (Path(__file__).parent / "templates" / "landing.html").read
 # Sapphire sweeps need the 25,000 gasLimitNativeSweep; a pre-upgrade proxy signs
 # them at 21,000 and strands every deposit. The lifespan refuses to start below this.
 REQUIRED_ACCOUNTING_VERSION = 3
+
+# Uvicorn installs its own handlers before importing src.main:app, even with python -m.
+redact_log_urls(logging.getLogger("uvicorn"))
 
 settings = load_settings()
 
