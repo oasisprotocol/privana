@@ -17,11 +17,11 @@ from sapphirepy import sapphire
 from web3 import AsyncWeb3, Web3
 from web3.constants import ADDRESS_ZERO
 from web3.contract import AsyncContract
-from web3.exceptions import ContractLogicError
+from web3.exceptions import ContractCustomError, ContractLogicError
 from web3.middleware import SignAndSendRawMiddlewareBuilder
 from web3.types import TxParams
 
-from src.abi.accounting import ACCOUNTING_ABI
+from src.abi.accounting import ACCOUNTING_ABI, get_error_name
 from src.abi.accounting_siwe_auth import ACCOUNTING_SIWE_AUTH_ABI
 from src.clients.rofl import (
     ROFL_QUERY_SIGNER_KEY,
@@ -1003,10 +1003,19 @@ class AccountingContractService:
         user = self._require_address(payload["user_address"], "user_address")
         lock_id = self._require_positive(payload["lock_id"], "lock_id")
 
-        fn = self.contract.functions.unlockSingleLock(
-            user,
-            lock_id,
-        )
+        try:
+            reader = await self._get_confidential_reader_contract()
+            fn = reader.functions.unlockSingleLock(user, lock_id)
+            await fn.call()
+        except ContractLogicError as exc:
+            name = None
+            if isinstance(exc, ContractCustomError):
+                name = get_error_name(HexBytes(exc.data)[:4])
+            raise TransactionRevertedError(f"Unlock reverted: {name or 'unknown'}") from exc
+        except ValueError as exc:
+            # The routes treat ValueError as bad input, not a failed Sapphire read.
+            raise RuntimeError("Failed to check unlock") from exc
+
         return await self._submit(fn._encode_transaction_data())
 
     async def request_withdrawal(self, payload: Dict) -> SubmissionResult:
@@ -1251,7 +1260,15 @@ class AccountingContractService:
         """Unlock all expired locks for a user."""
         user = self._require_address(payload["user_address"], "user_address")
 
-        fn = self.contract.functions.unlockAllExpiredLocks(user)
+        try:
+            reader = await self._get_confidential_reader_contract()
+            fn = reader.functions.unlockAllExpiredLocks(user)
+            unlocked_count = await fn.call()
+        except ValueError as exc:
+            raise RuntimeError("Failed to check expired locks") from exc
+
+        if unlocked_count == 0:
+            raise ValueError("No expired locks to unlock")
         return await self._submit(fn._encode_transaction_data())
 
     async def get_token_info(self, token_id: str) -> Dict[str, Any]:

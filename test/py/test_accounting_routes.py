@@ -6,12 +6,13 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from web3 import Web3
-from web3.exceptions import ContractCustomError
+from web3 import AsyncWeb3, Web3
+from web3.exceptions import ContractCustomError, ContractLogicError, Web3RPCError
 
 import src.api.routes as routes
 import src.auth.dependencies as auth_dependencies
 from src.auth.auth_token_service import AuthTokenService
+from src.clients.rofl import RoflSubmissionResult
 from src.config.chain_config import get_finality_depth
 from src.crypto.deoxysii import AEAD
 from src.models.private_read import PrivateReadAuth
@@ -61,6 +62,104 @@ def _make_transfer_client() -> TestClient:
     app.include_router(routes.router)
     app.dependency_overrides[routes._require_caller] = lambda: BENEFICIARY
     return TestClient(app)
+
+
+@pytest.fixture
+def unlock_rpc(monkeypatch):
+    service = routes._service
+    w3 = AsyncWeb3()
+    call = AsyncMock()
+    monkeypatch.setattr(w3.eth, "call", call)
+    reader = w3.eth.contract(address=service.contract_address, abi=service.contract.abi)
+    monkeypatch.setattr(service, "contract_reader", None)
+    monkeypatch.setattr(service, "_confidential_contract_reader", reader)
+    submit = AsyncMock(return_value=RoflSubmissionResult(submission_id="sub-1"))
+    monkeypatch.setattr(service.rofl_client, "submit_tx", submit)
+    return call, submit
+
+
+def test_unlock_all_skips_empty_result(unlock_rpc) -> None:
+    call, submit = unlock_rpc
+    call.return_value = bytes(32)
+
+    response = _make_client().post(
+        "/v1/accounting/funds/unlock-all-expired", json={"user_address": BENEFICIARY}
+    )
+
+    assert response.status_code == 400
+    assert response.json() == {"detail": "No expired locks to unlock"}
+    submit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "endpoint,body,result",
+    [
+        ("unlock", {"user_address": BENEFICIARY, "lock_id": 7}, b""),
+        ("unlock-all-expired", {"user_address": BENEFICIARY}, (2).to_bytes(32, "big")),
+    ],
+)
+def test_unlock_submits_the_checked_call_once(unlock_rpc, endpoint, body, result) -> None:
+    call, submit = unlock_rpc
+    call.return_value = result
+
+    response = _make_client().post(f"/v1/accounting/funds/{endpoint}", json=body)
+
+    assert response.status_code == 200
+    assert response.json()["submission_id"] == "sub-1"
+    submit.assert_awaited_once()
+    assert submit.await_args.args[0]["data"] == call.await_args.args[0]["data"]
+
+
+@pytest.mark.parametrize("reason", ["InvalidLockId", "LockNotExpired"])
+def test_single_unlock_returns_revert_without_submitting(unlock_rpc, reason) -> None:
+    call, submit = unlock_rpc
+    selector = Web3.keccak(text=f"{reason}()")[:4]
+    call.side_effect = ContractCustomError(data=Web3.to_hex(selector))
+
+    response = _make_client().post(
+        "/v1/accounting/funds/unlock", json={"user_address": BENEFICIARY, "lock_id": 7}
+    )
+
+    assert response.status_code == 422
+    assert reason in response.json()["detail"]
+    submit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [Web3RPCError("key manager failure"), ValueError("Invalid RPC response")],
+)
+def test_single_unlock_reports_failed_read_without_submitting(unlock_rpc, error) -> None:
+    call, submit = unlock_rpc
+    call.side_effect = error
+
+    response = _make_client().post(
+        "/v1/accounting/funds/unlock", json={"user_address": BENEFICIARY, "lock_id": 7}
+    )
+
+    assert response.status_code == 500
+    submit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        ContractLogicError("execution reverted"),
+        ConnectionError("RPC unavailable"),
+        Web3RPCError("key manager failure"),
+        ValueError("Invalid RPC response"),
+    ],
+)
+def test_unlock_all_fails_closed_when_check_fails(unlock_rpc, error) -> None:
+    call, submit = unlock_rpc
+    call.side_effect = error
+
+    response = _make_client().post(
+        "/v1/accounting/funds/unlock-all-expired", json={"user_address": BENEFICIARY}
+    )
+
+    assert response.status_code == 500
+    submit.assert_not_called()
 
 
 def test_withdraw_from_lock_route_wires_to_service(monkeypatch) -> None:
