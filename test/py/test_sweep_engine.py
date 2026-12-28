@@ -72,6 +72,7 @@ def state_dir(tmp_path):
 @pytest.fixture
 def mock_accounting():
     svc = AsyncMock()
+    svc.get_gas_tank_address.return_value = "0x" + "ff" * 20
     svc.generate_sweep_native = AsyncMock(return_value=b"\x01\x02\x03")
     svc.generate_sweep_erc20 = AsyncMock(return_value=b"\x04\x05\x06")
     svc.generate_gas_funding_tx = AsyncMock(return_value=b"\x07\x08\x09")
@@ -169,10 +170,8 @@ def test_state_persistence(engine, state_dir):
 
 
 @pytest.mark.asyncio
-async def test_sweep_native_full_cycle(engine, mock_accounting):
+async def test_sweep_native_full_cycle(engine, mock_accounting, tmp_path):
     """Native sweep: IDLE → PENDING → SWEPT → credit → IDLE."""
-    "0x" + "aa" * 20
-
     with patch.object(engine, "_get_web3") as mock_get_w3:
         w3 = _mock_w3()
         # Balance query
@@ -195,9 +194,12 @@ async def test_sweep_native_full_cycle(engine, mock_accounting):
     mock_accounting.credit_deposit.assert_called_once()
     # State is back to idle (record cleaned up)
     assert engine.get_record_by_deposit_id("0x" + "22" * 32) is None
+    assert (tmp_path / ("bb" * 20) / f"deposits_{'11' * 32}.json").is_file()
     # A record without a scanned block (claimed before the upgrade) leaves the next claim to
     # start after the sweep, not from block 0.
-    assert "scanned_to_block" not in engine._load_scan("0x" + "11" * 32, "0x" + "aa" * 20)
+    assert "scanned_to_block" not in engine._address_history(
+        NATIVE_TOKEN, "0x" + "bb" * 20, DEPOSIT_ADDRESS
+    )
 
 
 @pytest.mark.asyncio
@@ -409,7 +411,7 @@ async def test_safe_gas_price_edge_signals(engine):
 def test_a_finished_deposit_keeps_its_own_token_id(engine):
     _plan(engine)
     record = engine.get_record_by_deposit_id("0x" + "22" * 32)
-    engine._save_scan(record.token_id_hex, record.deposit_address, 7, finished=record)
+    engine._save_deposits(record)
 
     entry = _finished(engine, record)
 
@@ -1253,7 +1255,7 @@ async def test_credited_transfers_are_never_claimed_again(engine, mock_accountin
     assert second.status is BalanceClaimStatus.STARTED
     assert [t["amount"] for t in second.record.incoming_txes] == [5 * 10**6]
     assert second.record.amount == 5 * 10**6
-    # The record is gone, the scan file still maps the deposit to its incoming txes.
+    # The record is gone, the deposits file still maps the deposit to its incoming txes.
     assert engine.get_record_by_deposit_id(first.deposit_id_hex) is None
     entry = _finished(engine, first)
     assert entry["incoming_txes"] == [{**t, "kyt": "clean"} for t in first.incoming_txes]
@@ -1279,7 +1281,7 @@ async def test_gas_funding_is_not_claimed_as_a_deposit(engine, mock_accounting, 
 async def test_a_deposit_after_funds_left_the_address_is_claimed_alone(
     engine, mock_accounting, chain
 ):
-    """Without a scan file (first claim after an upgrade), transfers before the address's
+    """Without a saved cursor (first claim after an upgrade), transfers before the address's
     last outgoing transfer are taken as gone: only the later deposit is claimed."""
     chain.mine_foreign(500, native_out=chain.native - SWEEP_FEE)  # an earlier sweep or withdraw
     chain.deposit(10**17, block=600)
@@ -1292,7 +1294,7 @@ async def test_a_deposit_after_funds_left_the_address_is_claimed_alone(
 
 @pytest.mark.asyncio
 async def test_an_erc20_sweep_does_not_hide_earlier_native_deposits(engine, chain):
-    """Without a scan file, the native transfer of 0 an ERC20 sweep is listed as took no
+    """Without a saved cursor, the native transfer of 0 an ERC20 sweep is listed as took no
     native funds, so a native deposit before it is still claimed."""
     chain.mine_foreign(500, native_out=chain.native - SWEEP_FEE)  # the last native sweep
     chain.deposit(10**17, block=600)
@@ -1323,18 +1325,25 @@ async def test_a_withdraw_after_a_credited_sweep_does_not_strand_later_deposits(
 
 
 @pytest.mark.asyncio
-async def test_a_claim_racing_a_credit_does_not_reclaim_its_transfers(engine, chain):
+@pytest.mark.parametrize("same_address", [True, False])
+async def test_a_concurrent_credit_only_invalidates_claims_for_its_address(
+    engine, chain, same_address
+):
     read_balance = engine._get_balance
 
     async def credit_lands_during_the_read(*args):
-        engine._save_scan(NATIVE_TOKEN, DEPOSIT_ADDRESS, START_HEAD)
+        credited = _same_address_record(ID_A, NATIVE_TOKEN)
+        if not same_address:
+            credited.deposit_address = "0x" + "ed" * 20
+        credited.scanned_to_block = START_HEAD
+        engine._save_deposits(credited)
         return await read_balance(*args)
 
-    engine._save_scan(NATIVE_TOKEN, DEPOSIT_ADDRESS, 0)
     with patch.object(engine, "_get_balance", credit_lands_during_the_read):
         claim = await _claim(engine, "native")
 
-    assert claim.status is BalanceClaimStatus.NONE
+    expected = BalanceClaimStatus.NONE if same_address else BalanceClaimStatus.STARTED
+    assert claim.status is expected
 
 
 @pytest.mark.asyncio
@@ -1390,9 +1399,8 @@ async def test_one_tx_funding_an_address_twice_is_one_deposit_of_both_transfers(
 
 
 def _finished(engine, record) -> dict:
-    """The scan file entry of a finished deposit."""
-    scan = engine._load_scan(record.token_id_hex, record.deposit_address)
-    return scan["deposits"][record.deposit_id_hex.lower()]
+    """The deposits file entry of a finished deposit."""
+    return dict(engine.finished_deposits(record.beneficiary))[record.deposit_id_hex.lower()]
 
 
 def _tx_hash(n: int) -> str:
@@ -1408,6 +1416,44 @@ async def _sweep_until_credited(engine, chain, record):
     await task
 
 
+@pytest.mark.asyncio
+async def test_rotated_addresses_share_history_but_scan_independently(
+    engine, chain, kyt_provider, tmp_path
+):
+    first = (await _claim(engine, "erc20")).record
+    # A payment to the old address arrives while its sweep is in flight.
+    chain.deposit(7 * 10**6, native=False, block=first.scanned_to_block + 1)
+    await _sweep_until_credited(engine, chain, first)
+
+    # The new address has a transfer from before the old address's cursor.
+    rotated = "0x" + "ed" * 20
+    chain._log_transfer("erc20", 3 * 10**6, 2, to=rotated)
+    chain.token += 3 * 10**6
+    kyt_provider.verdicts[chain.transfers[-1]["hash"]] = KytVerdict.FLAGGED
+    owner = Web3.to_checksum_address(first.beneficiary)
+    second = await engine.claim_balance(
+        deposit_address=rotated,
+        beneficiary=owner,
+        chain_type="evm",
+        version=1,
+        chain_id=84532,
+        **ASSETS["erc20"],
+    )
+    assert second.amount == 3 * 10**6
+    await engine.sweep(_id_bytes(second.record))
+
+    assert list(tmp_path.rglob("deposits_*.json")) == [
+        tmp_path / ("bb" * 20) / f"deposits_{'22' * 32}.json"
+    ]
+    entries = dict(engine.finished_deposits(owner))
+    assert entries[first.deposit_id_hex]["sweep_tx_hash"]
+    assert entries[second.record.deposit_id_hex]["incoming_txes"][0]["kyt"] == "flagged"
+    # The second cursor is now ahead. The original address still has its own cursor
+    # and recognizes its sweep, so the intervening payment is still claimable.
+    again = await _claim(engine, "erc20")
+    assert [t["amount"] for t in again.record.incoming_txes] == [7 * 10**6]
+
+
 def _withdraw(chain, amount, block):
     """An emergency withdraw of ``amount`` tokens out of the deposit address at ``block``."""
     chain.token -= amount
@@ -1415,8 +1461,7 @@ def _withdraw(chain, amount, block):
 
 
 async def _credit_first_sweep(engine, chain):
-    """Sweep and credit the starting tokens, then hold more at the address behind the scan
-    file, as funds the next claims don't cover."""
+    """Credit the starting tokens and leave an extra balance outside the next claim."""
     claim = await _claim(engine, "erc20")
     await _sweep_until_credited(engine, chain, claim.record)
     chain.token += 100 * 10**6
@@ -1491,7 +1536,9 @@ async def test_a_sweep_waits_until_the_addresss_last_tx_is_old_enough_to_be_list
 @pytest.mark.asyncio
 async def test_a_zero_value_transfer_out_is_not_a_withdraw(engine, chain):
     """An ERC20 sweep is also listed as a native transfer of 0 out of the address."""
-    engine._save_scan(NATIVE_TOKEN, DEPOSIT_ADDRESS, 1)
+    credited = _same_address_record(ID_A, NATIVE_TOKEN)
+    credited.scanned_to_block = 1
+    engine._save_deposits(credited)
     chain.deposit(10**17, block=2)
     chain._log_transfer("external", 0, 3, DEPOSIT_ADDRESS, "0x" + "cc" * 20)
 
@@ -1524,6 +1571,8 @@ async def test_a_deposit_waiting_on_kyt_takes_in_later_transfers_and_passes_on_p
 
     (successor,) = engine._records()
     assert [t["tx_hash"] for t in successor.incoming_txes] == [_tx_hash(2)]
+    credited = _finished(engine, claim.record)
+    assert [t["tx_hash"] for t in credited["incoming_txes"]] == [_tx_hash(3)]
 
     # A later transfer joins the successor; its pending tx, behind the cursor, stays in it.
     chain.deposit(7 * 10**6, native=False, block=chain.head - FINALITY_DEPTH + 1)
@@ -1633,12 +1682,40 @@ def test_a_finished_successor_is_not_saved_again(engine):
     engine._save_pending_as_successor(record)
     successor = next(r for r in engine._records() if r.deposit_id_hex != record.deposit_id_hex)
     successor.incoming_txes[0]["kyt"] = "flagged"
-    engine._save_scan(successor.token_id_hex, successor.deposit_address, None, finished=successor)
+    engine._save_deposits(successor)
     engine._delete_record(successor.deposit_id_hex)
 
     engine._save_pending_as_successor(record)
 
     assert engine.get_record_by_deposit_id(successor.deposit_id_hex) is None
+
+
+@pytest.mark.asyncio
+async def test_recovering_a_credited_deposit_does_not_reclaim_its_successors_transfers(
+    engine, chain, kyt_provider
+):
+    """A crash leaves the record of a credited deposit, and its successor takes in a later
+    transfer and finishes first. The flagged tx left at the address would pay for a second
+    credit of that transfer."""
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.PENDING
+    chain.deposit(5 * 10**6, native=False, block=2)
+    parent = (await _claim(engine, "erc20")).record
+    with patch.object(engine, "_delete_record", side_effect=OSError("crash")):
+        with pytest.raises(OSError):
+            await _sweep_until_credited(engine, chain, parent)
+    credited = engine.get_record_by_deposit_id(parent.deposit_id_hex)
+    engine._delete_record(parent.deposit_id_hex)
+
+    chain.deposit(7 * 10**6, native=False, block=chain.head + 1)
+    await chain.advance(chain.head + 1 + FINALITY_DEPTH)
+    successor = (await _claim(engine, "erc20")).record
+    kyt_provider.verdicts[_tx_hash(2)] = KytVerdict.FLAGGED
+    await _sweep_until_credited(engine, chain, successor)
+
+    engine._save_record(credited)
+    await engine.sweep(_id_bytes(credited))
+
+    assert (await _claim(engine, "erc20")).status is BalanceClaimStatus.NONE
 
 
 @pytest.mark.asyncio

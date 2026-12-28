@@ -664,6 +664,9 @@ class DepositCheckResponse(BaseModel):
 
     status: Literal["credited", "pending", "error", "none"]
     deposit_id: str | None = None
+    timestamp: int | None = Field(
+        default=None, description="Time the deposit sweep was created, in Unix seconds."
+    )
     amount: str | None = None
     token_id: str | None = None
     detail: str | None = None
@@ -677,8 +680,8 @@ class DepositCheckResponse(BaseModel):
     finality: DepositFinalityProgress | None = Field(
         default=None,
         description=(
-            "Pending deposits only, from GET /deposits/status and status-by-tx. Null until "
-            "the sweep tx is signed, or when the chain can't be read."
+            "Pending deposits only, from GET /deposits, /deposits/status and status-by-tx. "
+            "Null until the sweep tx is signed, or when the chain can't be read."
         ),
     )
 
