@@ -664,6 +664,9 @@ class DepositCheckResponse(BaseModel):
 
     status: Literal["credited", "pending", "error", "none"]
     deposit_id: str | None = None
+    timestamp: int | None = Field(
+        default=None, description="Time the deposit sweep was created, in Unix seconds."
+    )
     amount: str | None = None
     token_id: str | None = None
     detail: str | None = None

@@ -372,6 +372,18 @@
             "title": "Status",
             "type": "string"
           },
+          "timestamp": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Time the deposit sweep was created, in Unix seconds.",
+            "title": "Timestamp"
+          },
           "token_id": {
             "anyOf": [
               {
@@ -2927,6 +2939,81 @@
           }
         ],
         "summary": "Get Balance",
+        "tags": [
+          "Accounting"
+        ]
+      }
+    },
+    "/v1/accounting/deposits": {
+      "get": {
+        "description": "List the caller's active and finished deposits from local storage.",
+        "operationId": "get_deposits_v1_accounting_deposits_get",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-SIWE-Token",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Siwe-Token"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/DepositCheckResponse"
+                  },
+                  "title": "Response Get Deposits V1 Accounting Deposits Get",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Deposits",
         "tags": [
           "Accounting"
         ]
